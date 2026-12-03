@@ -146,6 +146,7 @@ namespace Game
             {
                 if (name == "animationClip") move.animationClip = value.stringValue;
                 else if (name == "inputButton") move.inputButton = value.stringValue;
+                else if (name == "modifier") move.modifierButton = value.stringValue;
                 else if (name == "displayName") move.displayName = value.stringValue;
                 else if (name == "stance")
                 {
@@ -167,6 +168,7 @@ namespace Game
                 else if (name == "onBlockStun") move.onBlockStunFrames = static_cast<uint32_t>(value.numberValue);
                 else if (name == "damage") move.damage = static_cast<int32_t>(value.numberValue);
                 else if (name == "guardHeight") move.guardHeight = ParseGuardHeight(value.stringValue);
+                else if (name == "grabSlam") move.grabSlamFrames = static_cast<uint32_t>(value.numberValue);
                 else if (name == "impact")
                 {
                     if (value.isNumber)
@@ -211,6 +213,7 @@ namespace Game
                 move.recoveryFrames = static_cast<uint32_t>(std::lround(static_cast<float>(move.recoveryFrames) * speedScale));
                 move.onHitStunFrames = static_cast<uint32_t>(std::lround(static_cast<float>(move.onHitStunFrames) * speedScale));
                 move.onBlockStunFrames = static_cast<uint32_t>(std::lround(static_cast<float>(move.onBlockStunFrames) * speedScale));
+                move.grabSlamFrames = static_cast<uint32_t>(std::lround(static_cast<float>(move.grabSlamFrames) * speedScale));
                 // Only an EXPLICITLY-authored game-feel tick count is 60Hz and needs the same
                 // lockstep rescale as startup/active/recovery. A field still at its sentinel is
                 // filled later by FinalizeMoveTiming directly in runtime-tick space, so it must

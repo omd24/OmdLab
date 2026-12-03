@@ -14,7 +14,9 @@ namespace Foundation
 
 #ifdef OMD_WINDOWS
     // Creates and shows a top-level game window. Returns null on failure.
-    HWND CreateGameWindow(const char* title, int width, int height);
+    // quiet = unattended runs: the window is a non-activating tool window placed off-screen, so it never
+    // takes focus or shows up in the taskbar (rendering and screenshots do not depend on it being seen).
+    HWND CreateGameWindow(const char* title, int width, int height, bool quiet = false);
 
     // Pumps pending Win32 messages without blocking. Returns false once WM_QUIT has been
     // posted (e.g. the window was closed), true otherwise.

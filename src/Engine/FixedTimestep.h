@@ -15,7 +15,11 @@ namespace Engine
     struct FixedTimestepAccumulator
     {
         static constexpr float kFixedDeltaSeconds = 1.0f / 60.0f;
-        static constexpr uint32_t kMaxTicksPerFrame = 8; // Spiral-of-death guard.
+        static constexpr uint32_t kMaxTicksPerFrame = 8; // Default spiral-of-death guard.
+
+        // Per-frame tick limit. Raised by callers that deliberately run the simulation far faster
+        // than real time (batch runs without presentation).
+        uint32_t maxTicksPerFrame = kMaxTicksPerFrame;
 
         float accumulatedSeconds = 0.0f;
         uint32_t tickCount = 0; // Monotonically increasing - usable directly as a tick number.
@@ -27,12 +31,12 @@ namespace Engine
         }
 
         // Returns true once per fixed tick that should run this frame, false once caught up.
-        // If the backlog would exceed kMaxTicksPerFrame (e.g. after a breakpoint or a window
+        // If the backlog would exceed maxTicksPerFrame (e.g. after a breakpoint or a window
         // drag stalls the render loop), the remaining backlog is dropped rather than spiraling
         // - the sim falls behind wall-clock time instead of trying to catch up in one frame.
         bool TryConsumeTick()
         {
-            if (ticksConsumedThisFrame >= kMaxTicksPerFrame)
+            if (ticksConsumedThisFrame >= maxTicksPerFrame)
             {
                 accumulatedSeconds = 0.0f;
                 return false;

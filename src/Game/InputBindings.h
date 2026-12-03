@@ -20,6 +20,7 @@ namespace Game
         Block,
         Run,
         Special,
+        Grab,
         Count
     };
 

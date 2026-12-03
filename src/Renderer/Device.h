@@ -58,6 +58,13 @@ namespace Renderer
         //
         // TODO(OM): pipeline multiple frames in flight once performance
         // actually demands it.
+        // Whether Present waits for the display's refresh (default). Unattended runs turn this off so frames
+        // are produced as fast as they can be rendered.
+        static void SetVSync(bool enabled)
+        {
+            OMD_GFX_CALL(Device, SetVSync(enabled));
+        }
+
         static void EndFrame()
         {
             OMD_GFX_CALL(Device, EndFrame());

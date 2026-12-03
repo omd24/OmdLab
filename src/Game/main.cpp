@@ -26,6 +26,12 @@
 #include "InputBindings.h"
 #include "LocalTestScene.h"
 #include "AiOpponent.h"
+#include "BatchRun.h"
+#include "CombatText.h"
+#include "CombatTuning.h"
+#include "FightStats.h"
+#include "GrabTiming.h"
+#include "MatchSession.h"
 #include "Hud.h"
 #include "SfxCues.h"
 #include "Juice.h"
@@ -48,6 +54,8 @@
 #include <cstdio>
 #include <entt.hpp>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <functional>
 #include <imgui.h>
 #include <optional>
@@ -68,7 +76,14 @@ extern "C"
 
 int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
 {
-    Foundation::CreateDebugConsole("OmdLab - Debug Console");
+    // "--quiet": an unattended run - no console window, a non-activating off-screen game window, and no wait
+    // for the display, so it neither takes focus nor runs at screen speed. Captures and batch runs read the
+    // render target directly and do not depend on the window being visible.
+    const bool quietRun = commandLine != nullptr && std::wstring(commandLine).find(L"--quiet") != std::wstring::npos;
+    if (!quietRun)
+    {
+        Foundation::CreateDebugConsole("OmdLab - Debug Console");
+    }
 
     Foundation::Log::Init("logs/omdlab.log");
     Foundation::Log::Write(Foundation::Log::Severity::Info, "Game", "OmdLab starting up");
@@ -100,6 +115,35 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
 
 #if defined(OMD_PROTOTYPE)
     // "--seed N": the AI simulation seed (also used by the headless ai_sim capture).
+    const Game::BatchOptions batchOptions = Game::ParseBatchOptions(commandLine);
+    // "--match-auto A,Z,D": start a best-of-three match with that point allocation at launch and
+    // play it through unattended (one point is moved at the first break); the result is logged.
+    // "--match-quit" fast-forwards it and exits afterwards.
+    bool matchAuto = false;
+    bool matchAutoQuit = false;
+    bool matchAutoHold = false; // "--match-hold": stay on the between-round screen instead of continuing.
+    int matchAutoPoints[3] = { 3, 0, 0 };
+    {
+        const std::wstring cmd = commandLine != nullptr ? commandLine : L"";
+        matchAutoQuit = cmd.find(L"--match-quit") != std::wstring::npos;
+        matchAutoHold = cmd.find(L"--match-hold") != std::wstring::npos;
+        const size_t at = cmd.find(L"--match-auto");
+        if (at != std::wstring::npos)
+        {
+            matchAuto = true;
+            const wchar_t* cursor = cmd.c_str() + at + 12;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                while (*cursor == L' ' || *cursor == L',')
+                {
+                    ++cursor;
+                }
+                wchar_t* next = nullptr;
+                matchAutoPoints[axis] = static_cast<int>(std::wcstol(cursor, &next, 10));
+                cursor = next != nullptr ? next : cursor;
+            }
+        }
+    }
     uint32_t initialAiSeed = 1;
     if (commandLine != nullptr)
     {
@@ -135,7 +179,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
     constexpr unsigned int windowWidth = 1280;
     constexpr unsigned int windowHeight = 720;
 
-    HWND window = Foundation::CreateGameWindow("Fighter Lab", windowWidth, windowHeight);
+    HWND window = Foundation::CreateGameWindow("Fighter Lab", windowWidth, windowHeight, quietRun);
     if (window == nullptr)
     {
         Foundation::Log::Shutdown();
@@ -143,6 +187,10 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
     }
 
     Renderer::RenderTasks::Init(window, windowWidth, windowHeight);
+    if (quietRun)
+    {
+        Renderer::Device::SetVSync(false);
+    }
 
     // Shared fighter state topology (one file, whole roster) - loaded once, referenced by every
     // fighter entity's per-tick state-machine evaluation (not wired to gameplay until a later
@@ -152,8 +200,8 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
     Game::CombatDsl::CombatFile sharedStates;
     const bool sharedStatesLoaded = Game::CombatDsl::LoadCombatFile("data/combat_shared/states.combat", sharedStates);
     OMD_ASSERT(sharedStatesLoaded, "Failed to load data/combat_shared/states.combat");
-    OMD_ASSERT(sharedStates.states.size() == 7, "Expected 7 states in states.combat, got %zu", sharedStates.states.size());
-    for (const char* expectedState : { "Idle", "Walk", "Run", "Jump", "Attack", "HitStun", "KO" })
+    OMD_ASSERT(sharedStates.states.size() == 10, "Expected 10 states in states.combat, got %zu", sharedStates.states.size());
+    for (const char* expectedState : { "Idle", "Walk", "Run", "Jump", "Attack", "HitStun", "KO", "Grabbed", "Knockdown", "GetUp" })
     {
         bool found = false;
         for (const Game::CombatDsl::StateDecl& state : sharedStates.states)
@@ -656,6 +704,14 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
     // "let it actually stay down" check is one click away in the panel below. Declared
     // unconditionally, same reasoning as dummyBlocksHeld above.
     bool dummyUndying = true;
+    // Testing aid (debug window): when the player starts a grab while the dummy is in its wake-up
+    // immunity, the dummy answers `dummyGrabReactTicks` ticks after the grab begins - with a punch,
+    // or by jumping toward the grabber and striking - to see how a fast victim escapes grab spam.
+    bool dummyGrabReact = false;
+    int dummyGrabReactMode = 0; // 0 = poke, 1 = jump out
+    int dummyGrabReactTicks = 8;
+    int dummyGrabReactClock = -1; // Ticks since the watched grab began; -1 when idle.
+    bool dummyGrabReactSawGrab = false;
     // Latest tick's collision resolution - read by the debug draw list below between ticks, the
     // same "store the final answer" shape lastInputCommand already uses.
     Engine::CollisionEvents lastCollisionEvents;
@@ -874,6 +930,8 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
     Game::PrototypeConfig prototype;
     Game::MatchFlow matchFlow;
     Game::HudState hudState;
+    Game::CombatTextState combatText;
+    DirectX::XMFLOAT4X4 hudViewProjection{};
     float hudDeltaSeconds = 0.0f;
     Game::JuiceState juice;
     Game::SfxCues sfxCues;
@@ -897,11 +955,68 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         prototype.music = false;
     }
 #endif
+    Game::FightStats fightStats;
+    Game::BatchRun batchRun(batchOptions);
+    // "--grab-test": the deterministic experiment on the gap between consecutive grabs (see GrabTiming.h).
+    Game::GrabTimingRun grabTest(commandLine != nullptr && std::wstring(commandLine).find(L"--grab-test") != std::wstring::npos);
+    // "--grab-demo poke|jump [reaction] [press]": the same scenario at normal speed, repeating, with the
+    // full presentation - e.g. "--grab-demo poke 6" shows a fast victim hitting the grabber out of the
+    // second grab, "--grab-demo jump 12" a victim jumping out of it, "--grab-demo poke 20" one that is caught.
+    if (commandLine != nullptr)
+    {
+        const std::wstring cmd(commandLine);
+        const size_t at = cmd.find(L"--grab-demo");
+        if (at != std::wstring::npos)
+        {
+            std::wistringstream words(cmd.substr(at + 11));
+            std::wstring kind;
+            int reaction = 8;
+            int press = 28;
+            words >> kind >> reaction >> press;
+            grabTest = Game::GrabTimingRun::Demo(kind == L"jump", reaction, press);
+        }
+    }
+    if (batchRun.Active() || (grabTest.Active() && !grabTest.IsDemo()))
+    {
+        // Fights run unattended and far faster than real time: no presentation features, and a
+        // knocked-out fighter stays down (the run ends the fight itself).
+        prototype.hud = false;
+        prototype.matchFlow = false;
+        prototype.juice = false;
+        prototype.vfx = false;
+        prototype.backdrop = false;
+        prototype.sfx = false;
+        prototype.music = false;
+        dummyUndying = false;
+#ifdef OMD_DEV_TOOLS
+        captureDebugUIVisible = false;
+#endif
+    }
     // Puts both fighters back to a fresh round - same recovery the debug Reset button performs
     // for the fighters, without touching camera or tooling state.
     // Multiplier on both fighters' maximum health, applied when a round (re)starts. Adjustable in
     // the debug window.
     float healthScale = 1.0f;
+    // Consecutive ticks each fighter has stood with no input (for the idle_ticks stat).
+    uint32_t idleRunTicks[2] = { 0, 0 };
+    // A throw's hitbox touched a fighter it cannot catch (knocked down, just got up, airborne): the hit is
+    // registered to stop it re-triggering, but it is no hit - no damage, no impact sound or text.
+    const auto isFailedThrow = [&](entt::entity defender)
+    {
+        const Game::FighterState& defenderState = registry.get<Game::FighterState>(defender);
+        if (defenderState.currentState == "Grabbed" || defenderState.lastHitByAttacker == entt::null || !registry.valid(defenderState.lastHitByAttacker))
+        {
+            return false;
+        }
+        const Game::FighterState* attackerState = registry.try_get<Game::FighterState>(defenderState.lastHitByAttacker);
+        const Game::MoveSource* attackerMoves = registry.try_get<Game::MoveSource>(defenderState.lastHitByAttacker);
+        if (attackerState == nullptr || attackerMoves == nullptr || attackerMoves->moveTable == nullptr || attackerState->currentState != "Attack")
+        {
+            return false;
+        }
+        const Game::MoveDefinition* move = attackerMoves->moveTable->FindById(attackerState->activeMoveId);
+        return move != nullptr && move->guardHeight == Game::GuardHeight::Throw;
+    };
     const auto resetRound = [&]()
     {
         const int scaledFirst = static_cast<int>(characterDefinition.stats.maxHealth * healthScale + 0.5f);
@@ -915,8 +1030,10 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         registry.replace<Game::FighterState>(dummyEntity, Game::FighterState{});
         registry.replace<Game::Health>(dummyEntity, Game::Health{ secondMaxHealth, secondMaxHealth });
         dummyPunishCountdown = 0;
+        idleRunTicks[0] = idleRunTicks[1] = 0;
         Game::ClearProjectiles(registry, projectileSystem);
         Game::ClearVfx(vfxSystem);
+        Game::ClearCombatText(combatText);
         lastCollisionEvents = Engine::CollisionEvents{};
         sfxCues.OnRoundReset();
     };
@@ -957,23 +1074,57 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         view.x = registry.get<Engine::Transform>(entity).position.x;
         view.facingRight = state.facingRight;
         view.airborne = state.IsAirborne();
-        view.stunned = state.currentState == "HitStun" || state.currentState == "KO";
+        view.stunned = state.currentState == "HitStun" || state.currentState == "KO" || state.currentState == "Grabbed" ||
+                       state.currentState == "Knockdown" || state.currentState == "GetUp";
         view.knockedOut = state.currentState == "KO";
+        view.smoked = state.smoked;
+        view.guarding = state.blockHeldTicks >= 4 || (state.currentState == "HitStun" && state.hitReactionClip == "block_hit");
+        view.stunned = view.stunned || state.punishWindowTicks > 0;
+        view.punishWindowLeft = state.punishWindowTicks;
         view.attacking = state.currentState == "Attack";
+        if (view.attacking)
+        {
+            const Game::MoveDefinition* attackMove = table.FindById(state.activeMoveId);
+            view.grabbing = attackMove != nullptr && attackMove->guardHeight == Game::GuardHeight::Throw && !state.throwConnected;
+        }
+        view.running = state.currentState == "Run";
+        view.blockStunned = state.currentState == "HitStun" && state.hitReactionClip == "block_hit";
         view.attackInstance = state.attackInstanceId;
         view.framesInMove = state.framesInMove;
         if (view.attacking)
         {
             if (const Game::MoveDefinition* move = table.FindById(state.activeMoveId))
             {
+                view.strikeStartFrame = move->hitboxes.empty() ? move->startupFrames : move->hitboxes.front().frameStart;
                 view.strikeEndFrame = move->startupFrames + move->activeFrames;
+                if (move->guardHeight == Game::GuardHeight::Throw && !state.throwConnected)
+                {
+                    // Exposed only once the throw has been cut short (see kGrabWhiffCutMargin), so the
+                    // recovery time below is the real one.
+                    view.strikeEndFrame += Game::Tuning::kGrabWhiffCutMargin;
+                }
             }
         }
         view.health = health.current;
         view.maxHealth = health.max;
+        if (view.attacking && state.stateDurationFrames > state.framesInMove)
+        {
+            uint32_t left = state.stateDurationFrames - state.framesInMove;
+            // A staggered attacker loses every other tick: its slowed recovery lasts longer in real ticks.
+            left += (std::min)(state.staggerTicksRemaining / 2u, left);
+            // A throw that has run out without catching anyone is cut short on this very tick (see
+            // FighterState.cpp): report its real, short recovery.
+            if (const Game::MoveDefinition* attackMove = table.FindById(state.activeMoveId);
+                attackMove != nullptr && attackMove->guardHeight == Game::GuardHeight::Throw && !state.throwConnected &&
+                !state.throwWhiffed && state.framesInMove >= view.strikeEndFrame)
+            {
+                left = Game::Tuning::kGrabWhiffRecoveryFrames;
+            }
+            view.recoveryTicksLeft = left;
+        }
         if (view.attacking)
         {
-            const bool fireball = state.activeMoveId == "fireball";
+            const bool fireball = state.activeMoveId == "fireball" || state.activeMoveId == "smoke";
             view.castingFireball = fireball;
             const Game::MoveDefinition* move = table.FindById(state.activeMoveId);
             const uint32_t startup = move != nullptr ? move->startupFrames : 0u;
@@ -981,7 +1132,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             {
                 view.releaseFrame = startup + (move->timingCurveActive ? move->timingSnapFrames : 0u);
             }
-            view.exposed = state.framesInMove >= view.strikeEndFrame || (fireball && state.framesInMove > startup);
+            view.exposed = state.framesInMove >= view.strikeEndFrame || (fireball && state.framesInMove > startup) || state.staggered;
         }
         // The nearest enemy fireball moving toward this fighter.
         float nearest = 1.0e9f;
@@ -1026,6 +1177,201 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             sfxCues.OnFight();
         }
     };
+    // The point-allocation match (F8): best of three between two plan-driven fighters.
+    Game::MatchSession matchSession;
+    // The plan driving each fighter, or null to use the fight director. Set by a batch fight or a match round.
+    const Game::GamePlan* activePlan[2] = { nullptr, nullptr };
+    uint32_t matchRoundTicks = 0;
+    bool matchHotkeyWas = false;
+    const Game::GamePlan neutralPlan;
+    // What a plan's points give: ordinary damage and fireball damage grow with the points in
+    // aggression / zoning, health with the points in the guarding builds (CombatTuning.h). A plan without
+    // points restores the authored values.
+    const auto applyPlanPower = [&](int side, const Game::GamePlan& plan)
+    {
+        Game::CharacterDefinition& definition = side == 0 ? characterDefinition : dummyDefinition;
+        const float synergy = 1.0f + Game::Tuning::kHybridPowerPerPoint * static_cast<float>((std::max)(0, (std::min)(plan.points[0], plan.points[1]) - plan.points[2]));
+        Game::SetDamageScale(
+            definition.moveTable, synergy * (1.0f + Game::Tuning::kDamagePerAggressionPoint * static_cast<float>(plan.points[0])),
+            synergy * (1.0f + Game::Tuning::kFireballDamagePerZoningPoint * static_cast<float>(plan.points[1])),
+            1.0f + Game::Tuning::kThrowDamagePerGrapplePoint * static_cast<float>(plan.points[2]));
+        Game::SetFastFireball(definition.moveTable, plan.fastFireball);
+        const int boostedHealth = static_cast<int>(std::lround(
+            static_cast<float>(definition.stats.maxHealth) * synergy * (1.0f + Game::Tuning::kHealthPerGuardPoint * static_cast<float>(plan.points[1] + plan.points[2]))));
+        registry.replace<Game::Health>(side == 0 ? characterEntity : dummyEntity, Game::Health{ boostedHealth, boostedHealth });
+    };
+    const auto seedPlanBrains = [&](uint32_t seed)
+    {
+        Game::ResetAiBrain(playerBrain, seed);
+        Game::ResetAiBrain(dummyBrain, seed + 7919u);
+        // A plan's "fireball ready" rules start satisfied: the first throw is not delayed.
+        playerBrain.ticksSinceFireball = 1000;
+        dummyBrain.ticksSinceFireball = 1000;
+    };
+    // Sets up the batch run's current fight: both brains seeded from the job, a fresh round and
+    // fresh stats. The director is not used; the job's plans drive both fighters.
+    const auto beginBatchJob = [&]()
+    {
+        const Game::BatchJob& job = batchRun.Current();
+        aiSimulation = true;
+        resetRound();
+        if (batchRun.StartGap() > 0.0f)
+        {
+            registry.get<Engine::Transform>(dummyEntity).position.x = batchRun.StartGap();
+        }
+        activePlan[0] = &job.side[0].plan;
+        activePlan[1] = &job.side[1].plan;
+        applyPlanPower(0, job.side[0].plan);
+        applyPlanPower(1, job.side[1].plan);
+        seedPlanBrains(job.seed);
+        fightStats.Reset();
+    };
+    const auto startMatchRound = [&]()
+    {
+        activePlan[0] = &matchSession.Plan(0);
+        activePlan[1] = &matchSession.Plan(1);
+        aiSimulation = true;
+        if (gameSpeed < 1.2f)
+        {
+            gameSpeed = 1.25f;
+        }
+        resetRound();
+        applyPlanPower(0, matchSession.Plan(0));
+        applyPlanPower(1, matchSession.Plan(1));
+        seedPlanBrains(matchSession.RoundSeed());
+        fightStats.Reset();
+        matchRoundTicks = 0;
+        matchFlow.Reset();
+    };
+    // The side ahead at this moment: the one still standing after a knockout, otherwise the one
+    // with more health (the first side on a tie).
+    const auto roundLeader = [&]() -> int
+    {
+        const bool firstDown = registry.get<Game::FighterState>(characterEntity).currentState == "KO";
+        const bool secondDown = registry.get<Game::FighterState>(dummyEntity).currentState == "KO";
+        if (firstDown != secondDown)
+        {
+            return firstDown ? 1 : 0;
+        }
+        return registry.get<Game::Health>(dummyEntity).current > registry.get<Game::Health>(characterEntity).current ? 1 : 0;
+    };
+    const auto endMatchRound = [&](int winner)
+    {
+        matchSession.OnRoundEnd(winner, fightStats.Tracker().Snapshot(), matchRoundTicks);
+    };
+    const auto openMatchSetup = [&]()
+    {
+        matchSession.OpenSetup();
+        activePlan[0] = activePlan[1] = nullptr;
+        aiSimulation = false;
+        resetRound();
+        applyPlanPower(0, neutralPlan);
+        applyPlanPower(1, neutralPlan);
+    };
+    const auto closeMatch = [&]()
+    {
+        matchSession.Close();
+        activePlan[0] = activePlan[1] = nullptr;
+        aiSimulation = false;
+        resetRound();
+        applyPlanPower(0, neutralPlan);
+        applyPlanPower(1, neutralPlan);
+    };
+    // What a match screen's button does; the unattended run uses the same path as a click.
+    const auto handleMatchAction = [&](Game::MatchUiAction action)
+    {
+        switch (action)
+        {
+        case Game::MatchUiAction::StartRound:
+            // From the break between rounds the next round has to be begun first (a match that was
+            // just set up is already in its first round).
+            if (matchSession.GetPhase() == Game::MatchSession::Phase::Adjust)
+            {
+                matchSession.StartNextRound();
+            }
+            startMatchRound();
+            Foundation::Log::Write(Foundation::Log::Severity::Info, "Match", "round %d begins", matchSession.Round());
+            break;
+        case Game::MatchUiAction::CloseMatch:
+            closeMatch();
+            break;
+        case Game::MatchUiAction::NewMatch:
+            openMatchSetup();
+            break;
+        default:
+            break;
+        }
+    };
+    const auto finishBatch = [&]()
+    {
+        aiSimulation = false;
+        activePlan[0] = activePlan[1] = nullptr;
+        const std::string report = Game::WriteBatchReports(batchRun);
+        Foundation::Log::Write(
+            Foundation::Log::Severity::Info, "Batch", "%zu fights complete, reports written to logs/", batchRun.Summary().RunCount());
+        size_t lineStart = 0;
+        while (lineStart < report.size())
+        {
+            const size_t lineEnd = report.find('\n', lineStart);
+            const size_t length = (lineEnd == std::string::npos ? report.size() : lineEnd) - lineStart;
+            Foundation::Log::Write(Foundation::Log::Severity::Info, "Batch", "%s", report.substr(lineStart, length).c_str());
+            lineStart += length + 1;
+        }
+        PostQuitMessage(0);
+    };
+    if (batchRun.Active())
+    {
+        beginBatchJob();
+    }
+    // A grab-test job: a fresh round, the first fighter at the origin and the second one close enough to be thrown.
+    const auto beginGrabTestJob = [&]()
+    {
+        aiSimulation = false;
+        activePlan[0] = activePlan[1] = nullptr;
+        resetRound();
+        applyPlanPower(0, neutralPlan);
+        applyPlanPower(1, neutralPlan);
+        registry.get<Engine::Transform>(dummyEntity).position.x = 1.0f;
+    };
+    const auto finishGrabTest = [&]()
+    {
+        const std::string report = grabTest.Report();
+        std::ofstream("logs/grab_timing.txt") << report;
+        size_t lineStart = 0;
+        while (lineStart < report.size())
+        {
+            const size_t lineEnd = report.find('\n', lineStart);
+            const size_t length = (lineEnd == std::string::npos ? report.size() : lineEnd) - lineStart;
+            Foundation::Log::Write(Foundation::Log::Severity::Info, "GrabTest", "%s", report.substr(lineStart, length).c_str());
+            lineStart += length + 1;
+        }
+        PostQuitMessage(0);
+    };
+    if (grabTest.Active())
+    {
+        dummyUndying = false;
+        prototype.matchFlow = false;
+        beginGrabTestJob();
+    }
+    bool matchAutoMoved = false;
+    bool matchAutoLogged = false;
+    if (matchAuto)
+    {
+        matchSession.budget = std::clamp(matchAutoPoints[0] + matchAutoPoints[1] + matchAutoPoints[2], 3, 10);
+        matchSession.setupAggression = matchAutoPoints[0];
+        matchSession.setupZoning = matchAutoPoints[1];
+        matchSession.setupGrappling = matchAutoPoints[2];
+        matchSession.seed = initialAiSeed;
+        matchSession.OpenSetup();
+        matchSession.BeginMatch();
+        startMatchRound();
+        fastForward = matchAutoQuit;
+        fastForwardFactor = quietRun ? 40.0f : 8.0f;
+        if (quietRun)
+        {
+            simClock.maxTicksPerFrame = 48;
+        }
+    }
     if (prototype.sfx || prototype.music)
     {
         audioReady = Engine::Audio::Init();
@@ -1040,7 +1386,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         }
     }
 #ifdef OMD_DEV_TOOLS
-    if (captureRun && captureScriptName == "ai_sim")
+    if (captureRun && (captureScriptName == "ai_sim" || captureScriptName == "ai_feedback"))
     {
         fightDirector.fightLengthSeconds = 30.0f;
         startAiSimulation();
@@ -1103,6 +1449,10 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                 break;
             }
         }
+        if (matchSession.Active())
+        {
+            handleMatchAction(Game::DrawMatchUi(matchSession));
+        }
         if (!prototype.hud)
         {
             return;
@@ -1114,13 +1464,14 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         input.maxHealth[0] = first.max;
         input.health[1] = second.current;
         input.maxHealth[1] = second.max;
-        input.name[0] = "PLAYER 1";
-        input.name[1] = "PLAYER 2";
+        input.name[0] = matchSession.Active() ? "YOU" : "PLAYER 1";
+        input.name[1] = matchSession.Active() ? "OPPONENT" : "PLAYER 2";
         if (prototype.matchFlow && matchFlow.BannerVisible())
         {
             input.bannerVisible = true;
             input.bannerAlpha = matchFlow.BannerAlpha();
-            input.bannerSubtitle = matchFlow.WinnerSide() == 0 ? "PLAYER 1 WINS" : "PLAYER 2 WINS";
+            input.bannerSubtitle = matchSession.Active() ? (matchFlow.WinnerSide() == 0 ? "YOU WIN THE ROUND" : "OPPONENT WINS THE ROUND")
+                                                         : (matchFlow.WinnerSide() == 0 ? "PLAYER 1 WINS" : "PLAYER 2 WINS");
         }
         if (!input.bannerVisible && introSeconds > 0.0f)
         {
@@ -1132,6 +1483,8 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             input.bannerAlpha = std::clamp((std::min)(elapsed / 0.12f, introSeconds / 0.3f), 0.0f, 1.0f);
         }
         Game::DrawHud(hudState, input, hudDeltaSeconds);
+        Game::DrawMatchBanner(matchSession);
+        Game::DrawCombatText(combatText, hudViewProjection, hudDeltaSeconds);
     };
 #else
     const std::function<void()> hudUI;
@@ -1241,6 +1594,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             const DirectX::XMFLOAT2 shake = juice.ShakeOffset();
             shakenCamera.position.x += shake.x;
             shakenCamera.position.y += shake.y;
+            shakenCamera.fovYRadians *= 1.0f - Game::Tuning::kParryZoom * juice.ParryEnvelope();
         }
         else
         {
@@ -1248,6 +1602,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         }
         for (int side = 0; side < 2; ++side)
         {
+            juice.staggered[side] = registry.get<Game::FighterState>(side == 0 ? characterEntity : dummyEntity).staggerTicksRemaining > 0;
             const DirectX::XMFLOAT4 tint = juice.TintFor(side, fighterBaseTint[side]);
             Renderer::Buffer::Update(fighterTintBuffer[side], &tint, sizeof(tint));
         }
@@ -1265,6 +1620,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         }
         Game::UpdateSplash(splash, shakenCamera, aspectRatio, splashTime, menuActive && splashActive);
         const DirectX::XMFLOAT4X4 viewProjection = Engine::ComputeViewProjection(shakenCamera, aspectRatio);
+        hudViewProjection = viewProjection;
 #else
         const DirectX::XMFLOAT4X4 viewProjection = Engine::ComputeViewProjection(camera, aspectRatio);
 #endif
@@ -1294,7 +1650,8 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                 }
             }
             musicFade = (std::min)(1.0f, musicFade + deltaSeconds / 1.5f);
-            Engine::Audio::SetMusicVolume(currentMusic.empty() ? 0.0f : prototype.musicVolume * musicFade);
+            Engine::Audio::SetMusicVolume(
+                currentMusic.empty() ? 0.0f : prototype.musicVolume * musicFade * (1.0f - Game::Tuning::kParryMusicDuck * juice.ParryEnvelope()));
         }
         sfxCues.SetScale(prototype.sfxVolume);
         sfxCues.Tick(deltaSeconds);
@@ -1323,6 +1680,10 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                     continueActive = true;
                     continueState = Game::ContinueState{};
                 }
+                else if (matchSession.GetPhase() == Game::MatchSession::Phase::Fighting)
+                {
+                    endMatchRound(roundLeader());
+                }
                 else
                 {
                     resetRound();
@@ -1334,9 +1695,20 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         {
             matchFlow.Reset();
         }
+        if (prototype.juice)
+        {
+            simDeltaSeconds *= juice.ParryTimeScale(); // The perfect-block beat plays in slow motion.
+        }
         if (menuActive)
         {
             simDeltaSeconds = 0.0f; // The fight waits behind the menu.
+        }
+        if (batchRun.Active() || (grabTest.Active() && !grabTest.IsDemo()))
+        {
+            // A fixed block of ticks per rendered frame, independent of the frame time.
+            constexpr uint32_t kBatchTicksPerFrame = 300;
+            simClock.maxTicksPerFrame = kBatchTicksPerFrame;
+            simDeltaSeconds = static_cast<float>(kBatchTicksPerFrame) * Engine::FixedTimestepAccumulator::kFixedDeltaSeconds;
         }
         {
             // F2 toggles AI simulation, F3 restarts it with the next seed - usable with the
@@ -1367,6 +1739,65 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                 fastForward = !fastForward;
             }
             aiHotkeyF4Was = f4Down;
+            // F8: open the match setup (and close it again before the match starts).
+            const bool f8Down = Foundation::IsKeyDown(VK_F8);
+            if (f8Down && !matchHotkeyWas)
+            {
+                if (!matchSession.Active())
+                {
+                    openMatchSetup();
+                }
+                else if (matchSession.GetPhase() == Game::MatchSession::Phase::Setup)
+                {
+                    closeMatch();
+                }
+            }
+            matchHotkeyWas = f8Down;
+            if (matchAuto)
+            {
+                if (matchSession.GetPhase() == Game::MatchSession::Phase::Adjust && !matchAutoHold)
+                {
+                    if (!matchAutoMoved)
+                    {
+                        // Exercise the between-round tweak once: one point from the deepest axis to grappling.
+                        const int deepest = matchSession.PlayerPoints(0) >= matchSession.PlayerPoints(1) ? 0 : 1;
+                        matchAutoMoved = matchSession.MoveOnePoint(deepest, 2);
+                        Foundation::Log::Write(
+                            Foundation::Log::Severity::Info, "Match", "after round %d: moved one point %d -> grappling: %s (build now %s)", matchSession.Round(),
+                            deepest, matchAutoMoved ? "ok" : "refused", matchSession.Plan(0).name.c_str());
+                    }
+                    handleMatchAction(Game::MatchUiAction::StartRound);
+                }
+                else if (matchSession.GetPhase() == Game::MatchSession::Phase::MatchOver && !matchAutoLogged)
+                {
+                    matchAutoLogged = true;
+                    Foundation::Log::Write(
+                        Foundation::Log::Severity::Info, "Match", "match over: %s, rounds %d - %d; you %s, opponent %s",
+                        matchSession.MatchWinner() == 0 ? "YOU WIN" : "YOU LOSE", matchSession.Wins(0), matchSession.Wins(1),
+                        matchSession.Plan(0).name.c_str(), matchSession.Plan(1).name.c_str());
+                    for (const Game::MatchSession::RoundRecord& round : matchSession.Rounds())
+                    {
+                        Foundation::Log::Write(
+                            Foundation::Log::Severity::Info, "Match", "  round: winner %d, %u ticks, your build A%d Z%d G%d", round.winner, round.ticks,
+                            round.playerPoints[0], round.playerPoints[1], round.playerPoints[2]);
+                    }
+                    const Engine::StatSnapshot totals = matchSession.Totals();
+                    for (size_t stat = 0; stat < totals.names.size(); ++stat)
+                    {
+                        Foundation::Log::Write(
+                            Foundation::Log::Severity::Info, "Match", "  %-18s you %.0f  opponent %.0f", totals.names[stat].c_str(),
+                            totals.Get(0, static_cast<Engine::StatId>(stat)), totals.Get(1, static_cast<Engine::StatId>(stat)));
+                    }
+                    for (const std::string& line : matchSession.Insights())
+                    {
+                        Foundation::Log::Write(Foundation::Log::Severity::Info, "Match", "  insight: %s", line.c_str());
+                    }
+                    if (matchAutoQuit)
+                    {
+                        PostQuitMessage(0);
+                    }
+                }
+            }
             // F5: next fixed SFX variant (with random off). F6: random picks on/off.
             const bool f5Down = Foundation::IsKeyDown(VK_F5);
             if (f5Down && !sfxHotkeyF5Was)
@@ -1451,12 +1882,24 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             // is what makes "both facing the same way" or "facing away" unrepresentable, with no
             // special case near the walls.
             {
-                const float playerX = registry.get<Engine::Transform>(characterEntity).position.x;
-                const float dummyX = registry.get<Engine::Transform>(dummyEntity).position.x;
+                // While a throw is connected (and during the knockdown and get-up that follow) both
+                // fighters keep the way they face: the throw swings the held fighter over and behind the
+                // grabber, and re-deriving "who is on the left" every tick would flip both of them
+                // between frames and mirror the grabber's hands.
+                const auto holdsFacing = [](const Game::FighterState& fighter)
+                {
+                    return fighter.currentState == "Grabbed" || fighter.currentState == "Knockdown" || fighter.currentState == "GetUp" ||
+                           (fighter.currentState == "Attack" && fighter.throwConnected);
+                };
                 Game::FighterState& playerFacingState = registry.get<Game::FighterState>(characterEntity);
-                const bool playerOnLeft = Game::ResolveIsLeftOf(playerFacingState.facingRight, playerX, dummyX);
-                playerFacingState.facingRight = playerOnLeft;
-                registry.get<Game::FighterState>(dummyEntity).facingRight = !playerOnLeft;
+                if (!holdsFacing(playerFacingState) && !holdsFacing(registry.get<Game::FighterState>(dummyEntity)))
+                {
+                    const float playerX = registry.get<Engine::Transform>(characterEntity).position.x;
+                    const float dummyX = registry.get<Engine::Transform>(dummyEntity).position.x;
+                    const bool playerOnLeft = Game::ResolveIsLeftOf(playerFacingState.facingRight, playerX, dummyX);
+                    playerFacingState.facingRight = playerOnLeft;
+                    registry.get<Game::FighterState>(dummyEntity).facingRight = !playerOnLeft;
+                }
             }
 
             // See disableCharacterAnalogStickMovement's own declaration - unconditionally false
@@ -1476,12 +1919,16 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                 uint32_t attackInstance;
                 bool airborne;
                 bool attacking;
+                bool grabbed;
+                uint32_t slamCount;
+                bool smoked;
             };
             const auto snapshotFor = [&](entt::entity entity)
             {
                 const Game::FighterState& state = registry.get<Game::FighterState>(entity);
                 return HitSnapshot{ state.lastHitByAttacker, state.lastHitByAttackerInstanceId, registry.get<Game::Health>(entity).current,
-                                    state.attackInstanceId, state.IsAirborne(), state.currentState == "Attack" };
+                                    state.attackInstanceId, state.IsAirborne(), state.currentState == "Attack",
+                                    state.currentState == "Grabbed", state.slamCount, state.smoked };
             };
             const HitSnapshot beforeFighters[2] = { snapshotFor(characterEntity), snapshotFor(dummyEntity) };
 #endif
@@ -1501,18 +1948,39 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
 #if defined(OMD_PROTOTYPE)
             playerView = buildView(characterEntity, characterDefinition.moveTable);
             dummyView = buildView(dummyEntity, dummyDefinition.moveTable);
+            Game::AiIntent grabTestIntents[2];
+            if (grabTest.Active())
+            {
+                grabTest.Decide(
+                    registry.get<Game::FighterState>(characterEntity), registry.get<Game::FighterState>(dummyEntity),
+                    registry.get<Engine::Transform>(characterEntity).position.x, registry.get<Engine::Transform>(dummyEntity).position.x,
+                    grabTestIntents);
+                Game::ApplyAiIntent(grabTestIntents[0], simClock.tickCount, previousPlayerCommand, lastInputCommand);
+            }
             if (aiSimulation)
             {
-                const bool activity = playerView.attacking || dummyView.attacking || playerView.stunned || dummyView.stunned;
-                fightDirector.Update(
-                    Engine::FixedTimestepAccumulator::kFixedDeltaSeconds, playerView.health, dummyView.health, activity);
-                const Game::AiIntent intent =
-                    Game::TickAiBrain(playerBrain, playerView, dummyView, fightDirector.role[0], fightDirector.tuning[0]);
+                Game::AiRole playerRole = Game::AiRole::Neutral;
+                Game::AiTuning playerTuning;
+                const Game::GamePlan* playerPlan = nullptr;
+                if (activePlan[0] != nullptr)
+                {
+                    playerPlan = activePlan[0];
+                    playerTuning = playerPlan->tuning;
+                }
+                else
+                {
+                    const bool activity = playerView.attacking || dummyView.attacking || playerView.stunned || dummyView.stunned;
+                    fightDirector.Update(
+                        Engine::FixedTimestepAccumulator::kFixedDeltaSeconds, playerView.health, dummyView.health, activity);
+                    playerRole = fightDirector.role[0];
+                    playerTuning = fightDirector.tuning[0];
+                }
+                const Game::AiIntent intent = Game::TickAiBrain(playerBrain, playerView, dummyView, playerRole, playerTuning, playerPlan);
                 Game::ApplyAiIntent(intent, simClock.tickCount, previousPlayerCommand, lastInputCommand);
             }
 #endif
-            const bool fightersHeld = introSeconds > 0.0f || continueActive || matchFlow.BannerVisible();
-            if (fightersHeld)
+            const bool fightersHeld = introSeconds > 0.0f || continueActive || matchFlow.BannerVisible() || matchSession.HoldsFighters();
+            if (fightersHeld || registry.get<Game::FighterState>(characterEntity).punishWindowTicks > 0)
             {
                 const uint32_t heldTick = lastInputCommand.tick;
                 lastInputCommand = Engine::InputCommand{};
@@ -1682,17 +2150,59 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                 special.releasedThisTick = !dummySpecialThisTick && specialWasHeld;
             }
 #if defined(OMD_PROTOTYPE)
+            if (grabTest.Active())
+            {
+                Game::ApplyAiIntent(grabTestIntents[1], simClock.tickCount, previousDummyCommand, dummyInputCommand);
+            }
+            if (dummyGrabReact)
+            {
+                const Game::FighterState& grabber = registry.get<Game::FighterState>(characterEntity);
+                const Game::FighterState& victim = registry.get<Game::FighterState>(dummyEntity);
+                const bool grabbing = grabber.currentState == "Attack" && grabber.activeMoveId == "grab";
+                if (grabbing && !dummyGrabReactSawGrab && victim.throwImmuneTicks > 0 && victim.currentState == "Idle")
+                {
+                    dummyGrabReactClock = 0;
+                }
+                dummyGrabReactSawGrab = grabbing;
+                if (dummyGrabReactClock >= 0)
+                {
+                    Game::AiIntent react;
+                    const int since = dummyGrabReactClock - dummyGrabReactTicks;
+                    if (dummyGrabReactMode == 0)
+                    {
+                        react.punch = since == 0 || since == 10 || since == 20; // The poke, then the rest of the string.
+                    }
+                    else
+                    {
+                        if (since == 0)
+                        {
+                            react.jump = true;
+                            react.axis = registry.get<Engine::Transform>(characterEntity).position.x > registry.get<Engine::Transform>(dummyEntity).position.x ? 1.0f : -1.0f;
+                        }
+                        // The aerial strike, then a full string once it has landed.
+                        react.punch = since == 19 || since == 46 || since == 56 || since == 66;
+                    }
+                    Game::ApplyAiIntent(react, simClock.tickCount, previousDummyCommand, dummyInputCommand);
+                    if (++dummyGrabReactClock > dummyGrabReactTicks + 60)
+                    {
+                        dummyGrabReactClock = -1;
+                    }
+                }
+            }
             if (aiSimulation || dummyAiPreset >= 4)
             {
-                const Game::AiRole dummyRole = aiSimulation ? fightDirector.role[1] : Game::AiRole::Neutral;
+                const bool batchDriven = aiSimulation && activePlan[1] != nullptr;
+                const Game::AiRole dummyRole = (aiSimulation && !batchDriven) ? fightDirector.role[1] : Game::AiRole::Neutral;
                 const Game::AiTuning dummyTuning =
-                    aiSimulation ? fightDirector.tuning[1]
-                                 : Game::TuningForProfile(static_cast<Game::AiProfile>(std::clamp(dummyAiPreset - 4, 0, 2)));
-                const Game::AiIntent intent = Game::TickAiBrain(dummyBrain, dummyView, playerView, dummyRole, dummyTuning);
+                    batchDriven ? activePlan[1]->tuning
+                                : (aiSimulation ? fightDirector.tuning[1]
+                                                : Game::TuningForProfile(static_cast<Game::AiProfile>(std::clamp(dummyAiPreset - 4, 0, 2))));
+                const Game::AiIntent intent = Game::TickAiBrain(
+                    dummyBrain, dummyView, playerView, dummyRole, dummyTuning, batchDriven ? activePlan[1] : nullptr);
                 Game::ApplyAiIntent(intent, simClock.tickCount, previousDummyCommand, dummyInputCommand);
             }
 #endif
-            if (fightersHeld)
+            if (fightersHeld || registry.get<Game::FighterState>(dummyEntity).punishWindowTicks > 0)
             {
                 const uint32_t heldTick = dummyInputCommand.tick;
                 dummyInputCommand = Engine::InputCommand{};
@@ -1904,6 +2414,59 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                     sfxSeenCancelled = projectileSystem.cancelledPairs;
                     sfxCues.OnFireballCancelled();
                 }
+                // A throw connecting, and the held fighter hitting the floor: their own presentation.
+                for (int side = 0; side < 2; ++side)
+                {
+                    const Game::FighterState& state = registry.get<Game::FighterState>(fighters[side]);
+                    const DirectX::XMFLOAT3 at = registry.get<Engine::Transform>(fighters[side]).position;
+                    if (state.smoked && prototype.vfx && (state.framesInState % 5u) == 2u)
+                    {
+                        // A little smoke around the stunned fighter, so it is clear why it is locked.
+                        Game::VfxEvent cloud;
+                        cloud.type = Game::VfxType::Smoke;
+                        cloud.position = { at.x, at.y + 1.25f, at.z };
+                        cloud.intensity = 0.25f;
+                        Game::PushVfxEvent(vfxSystem, cloud);
+                    }
+                    if (state.currentState == "Grabbed" && !beforeFighters[side].grabbed)
+                    {
+                        if (prototype.sfx && audioReady)
+                        {
+                            sfxCues.OnGrab();
+                        }
+                        if (prototype.vfx)
+                        {
+                            Game::VfxEvent event;
+                            event.type = Game::VfxType::Grab;
+                            event.position = { at.x, at.y + 1.1f, at.z };
+                            Game::PushVfxEvent(vfxSystem, event);
+                        }
+                        if (prototype.juice)
+                        {
+                            juice.OnHit(side, 10, false, false, 4);
+                        }
+                    }
+                    if (state.slamCount != beforeFighters[side].slamCount)
+                    {
+                        if (prototype.sfx && audioReady)
+                        {
+                            sfxCues.OnSlam();
+                        }
+                        if (prototype.vfx)
+                        {
+                            Game::VfxEvent event;
+                            event.type = Game::VfxType::Slam;
+                            event.position = { at.x, Game::kFloorSurfaceY + 0.03f, at.z };
+                            event.intensity = 1.0f;
+                            Game::PushVfxEvent(vfxSystem, event);
+                        }
+                        if (prototype.juice)
+                        {
+                            juice.OnHit(side, 32, false, false, 2);
+                            juice.OnParry(); // The slam gets the same slow-motion beat as a perfect block.
+                        }
+                    }
+                }
                 // A hit registered this tick: the fighter's last-hit bookkeeping changed.
                 for (int side = 0; side < 2; ++side)
                 {
@@ -1911,6 +2474,32 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                     if (state.lastHitByAttacker == beforeFighters[side].lastHitBy &&
                         state.lastHitByAttackerInstanceId == beforeFighters[side].lastHitInstance)
                     {
+                        continue;
+                    }
+                    if (state.currentState == "Grabbed")
+                    {
+                        continue; // A throw has its own presentation above.
+                    }
+                    if (isFailedThrow(fighters[side]))
+                    {
+                        continue; // A throw that could not catch anyone is not a hit.
+                    }
+                    if (state.smoked)
+                    {
+                        // The smoke does no damage: its own sound and cloud, not an impact.
+                        if (prototype.sfx && audioReady)
+                        {
+                            sfxCues.OnSmoked();
+                        }
+                        if (prototype.vfx)
+                        {
+                            const DirectX::XMFLOAT3 at = registry.get<Engine::Transform>(fighters[side]).position;
+                            Game::VfxEvent event;
+                            event.type = Game::VfxType::Smoke;
+                            event.position = { at.x, at.y + 1.3f, at.z };
+                            event.intensity = 1.0f;
+                            Game::PushVfxEvent(vfxSystem, event);
+                        }
                         continue;
                     }
                     const int health = registry.get<Game::Health>(fighters[side]).current;
@@ -1921,14 +2510,22 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                         registry.all_of<Game::Projectile>(state.lastHitByAttacker);
                     if (prototype.sfx && audioReady)
                     {
-                        sfxCues.OnHit(beforeFighters[side].health - health, blocked, byFireball, knockout);
+                        if (blocked && state.lastHitPerfectBlock)
+                        {
+                            sfxCues.OnParry();
+                        }
+                        else
+                        {
+                            sfxCues.OnHit(beforeFighters[side].health - health, blocked, byFireball, knockout);
+                        }
                     }
                     if (prototype.vfx)
                     {
                         Game::VfxEvent event;
                         event.type = byFireball ? Game::VfxType::FireballImpact
                                                 : (knockout ? Game::VfxType::Knockout
-                                                            : (blocked ? Game::VfxType::Block : Game::VfxType::Hit));
+                                                            : (blocked ? (state.lastHitPerfectBlock ? Game::VfxType::Parry : Game::VfxType::Block)
+                                                                       : Game::VfxType::Hit));
                         const entt::entity attacker = state.lastHitByAttacker;
                         event.position = Game::ComputeContactPoint(registry, attacker, fighters[side]);
                         const bool attackerKnown = attacker != entt::null && registry.valid(attacker) && registry.all_of<Engine::Transform>(attacker);
@@ -1951,7 +2548,15 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                     {
                         continue;
                     }
-                    juice.OnHit(side, beforeFighters[side].health - health, blocked, knockout);
+                    const int emphasis = state.lastHitPerfectBlock                       ? 3
+                                         : state.lastHitKind == Game::HitKind::Punish    ? 2
+                                         : state.lastHitKind == Game::HitKind::Counter   ? 1
+                                                                                         : 0;
+                    juice.OnHit(side, beforeFighters[side].health - health, blocked, knockout, emphasis);
+                    if (blocked && state.lastHitPerfectBlock)
+                    {
+                        juice.OnParry();
+                    }
                     if (knockout)
                     {
                         // A longer freeze on the finishing blow.
@@ -1966,9 +2571,215 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                     }
                 }
             }
+            {
+                // Fight statistics from this tick's state changes (a hit shows up as the fighter's
+                // last-hit bookkeeping changing; a fireball's hit is credited to its owner).
+                const entt::entity statFighters[2] = { characterEntity, dummyEntity };
+                for (int side = 0; side < 2; ++side)
+                {
+                    const Game::FighterState& state = registry.get<Game::FighterState>(statFighters[side]);
+                    {
+                        // Standing with no input at all for more than 8 ticks in a row counts as doing nothing.
+                        const Engine::InputCommand& command = side == 0 ? lastInputCommand : dummyInputCommand;
+                        bool anyInput = std::fabs(command.axis) > 0.1f;
+                        for (const Engine::ButtonState& button : command.buttons)
+                        {
+                            anyInput = anyInput || button.held;
+                        }
+                        if (state.currentState == "Idle" && !anyInput && !fightersHeld)
+                        {
+                            if (++idleRunTicks[side] > 8u)
+                            {
+                                fightStats.OnIdleTick(side);
+                            }
+                        }
+                        else
+                        {
+                            idleRunTicks[side] = 0;
+                        }
+                    }
+                    if (state.currentState == "Attack" && state.attackInstanceId != beforeFighters[side].attackInstance)
+                    {
+                        fightStats.OnAttackStarted(side, state.activeMoveId);
+                    }
+                    if (state.IsAirborne() && !beforeFighters[side].airborne && state.currentState == "Jump")
+                    {
+                        fightStats.OnJump(side);
+                    }
+                    if (state.slamCount != beforeFighters[side].slamCount)
+                    {
+                        // The held fighter hits the floor: the slam's damage.
+                        const int slamDamage = beforeFighters[side].health - registry.get<Game::Health>(statFighters[side]).current;
+                        fightStats.OnHit(1 - side, slamDamage, false, false, Game::HitKind::Normal, false);
+                        if (prototype.hud)
+                        {
+                            const DirectX::XMFLOAT3 at = registry.get<Engine::Transform>(statFighters[side]).position;
+                            Game::SpawnCombatText(combatText, { at.x, at.y + 1.85f, at.z }, "SLAM " + std::to_string(slamDamage), { 255, 120, 60 }, 1.5f);
+                        }
+                    }
+                    if (state.currentState == "Grabbed" && !beforeFighters[side].grabbed)
+                    {
+                        // A throw connected: counted as a grab, not as an ordinary hit.
+                        const int grabberSide = state.grabbedBy == characterEntity ? 0 : 1;
+                        fightStats.OnGrab(grabberSide);
+                        if (prototype.hud)
+                        {
+                            const DirectX::XMFLOAT3 from = registry.get<Engine::Transform>(statFighters[grabberSide]).position;
+                            Game::SpawnCombatText(combatText, { from.x, from.y + 2.1f, from.z }, "GRAB!", { 255, 190, 60 }, 1.4f);
+                        }
+                        continue;
+                    }
+                    if (state.lastHitByAttacker == beforeFighters[side].lastHitBy &&
+                        state.lastHitByAttackerInstanceId == beforeFighters[side].lastHitInstance)
+                    {
+                        continue;
+                    }
+                    if (isFailedThrow(statFighters[side]))
+                    {
+                        continue;
+                    }
+                    int attackerSide = 1 - side;
+                    bool byFireball = false;
+                    entt::entity attacker = state.lastHitByAttacker;
+                    if (attacker != entt::null && registry.valid(attacker))
+                    {
+                        if (registry.all_of<Game::Projectile>(attacker))
+                        {
+                            byFireball = true;
+                            attacker = registry.get<Game::Projectile>(attacker).owner;
+                        }
+                        if (attacker == characterEntity)
+                        {
+                            attackerSide = 0;
+                        }
+                        else if (attacker == dummyEntity)
+                        {
+                            attackerSide = 1;
+                        }
+                    }
+                    if (state.smoked)
+                    {
+                        fightStats.OnSmoke(attackerSide);
+                        if (prototype.hud)
+                        {
+                            const DirectX::XMFLOAT3 at = registry.get<Engine::Transform>(statFighters[side]).position;
+                            Game::SpawnCombatText(combatText, { at.x, at.y + 1.85f, at.z }, "SMOKED", { 190, 195, 205 }, 1.1f);
+                        }
+                        continue;
+                    }
+                    const int damage = beforeFighters[side].health - registry.get<Game::Health>(statFighters[side]).current;
+                    const bool blockedHit = state.lastHitBlocked;
+                    fightStats.OnHit(attackerSide, damage, blockedHit, byFireball, state.lastHitKind, state.lastHitPerfectBlock);
+                    if (!batchRun.Active())
+                    {
+                        Foundation::Log::Write(
+                            Foundation::Log::Severity::Info, "Stats", "t%u side %d hit by side %d: damage %d %s%s%s", simClock.tickCount, side,
+                            attackerSide, damage, blockedHit ? "blocked" : "landed",
+                            state.lastHitPerfectBlock ? " PERFECT" : (state.lastHitKind == Game::HitKind::Punish ? " PUNISH" : (state.lastHitKind == Game::HitKind::Counter ? " COUNTER" : "")),
+                            byFireball ? " (fireball)" : "");
+                    }
+                    if (prototype.hud)
+                    {
+                        // Floating feedback over the fighter that was hit, coloured by what kind of
+                        // hit it was.
+                        Game::CombatTextColor color;
+                        std::string text = std::to_string(damage);
+                        float size = 1.0f;
+                        if (blockedHit && state.lastHitPerfectBlock)
+                        {
+                            color = { 80, 230, 255 };
+                            text = "PERFECT";
+                            size = 1.25f;
+                        }
+                        else if (blockedHit)
+                        {
+                            color = { 160, 185, 220 };
+                            size = 0.7f;
+                        }
+                        else if (state.lastHitKind == Game::HitKind::Punish)
+                        {
+                            color = { 255, 80, 70 };
+                            text = "PUNISH " + text;
+                            size = 1.35f;
+                        }
+                        else if (state.lastHitKind == Game::HitKind::Counter)
+                        {
+                            color = { 255, 165, 50 };
+                            text = "COUNTER " + text;
+                            size = 1.2f;
+                        }
+                        const DirectX::XMFLOAT3 at = registry.get<Engine::Transform>(statFighters[side]).position;
+                        Game::SpawnCombatText(combatText, { at.x, at.y + 1.85f, at.z }, text, color, size);
+                        if (blockedHit && state.lastHitPerfectBlock && !byFireball && attackerSide != side)
+                        {
+                            // Say why the attacker is dragging: it was perfectly blocked.
+                            const DirectX::XMFLOAT3 from = registry.get<Engine::Transform>(statFighters[attackerSide]).position;
+                            Game::SpawnCombatText(combatText, { from.x, from.y + 2.3f, from.z }, "STAGGERED", { 255, 130, 210 }, 0.8f);
+                        }
+                    }
+                }
+            }
             Game::UpdateProjectiles(registry, projectileSystem, lastCollisionEvents);
 #endif
             lastCollisionEvents = Engine::ResolveCollisions(registry);
+#if defined(OMD_PROTOTYPE)
+            if (matchSession.GetPhase() == Game::MatchSession::Phase::Fighting)
+            {
+                if (!fightersHeld)
+                {
+                    ++matchRoundTicks;
+                }
+                const bool knockout = registry.get<Game::FighterState>(characterEntity).currentState == "KO" ||
+                                      registry.get<Game::FighterState>(dummyEntity).currentState == "KO";
+                // A knockout is announced by the match flow (slow motion, banner) which then ends the
+                // round; without it, or on the time limit, the round ends here.
+                if (matchRoundTicks >= Game::Tuning::kMatchRoundMaxTicks || (knockout && !prototype.matchFlow))
+                {
+                    endMatchRound(roundLeader());
+                }
+            }
+            if (grabTest.Active())
+            {
+                if (grabTest.EndOfTick(registry.get<Game::FighterState>(characterEntity), registry.get<Game::FighterState>(dummyEntity)))
+                {
+                    if (grabTest.IsDemo())
+                    {
+                        Foundation::Log::Write(Foundation::Log::Severity::Info, "GrabTest", "Demo result: %s", grabTest.LastOutcome().c_str());
+                    }
+                    if (grabTest.Active())
+                    {
+                        beginGrabTestJob();
+                    }
+                    else
+                    {
+                        finishGrabTest();
+                    }
+                }
+            }
+            if (batchRun.Active())
+            {
+                Game::BatchObservation observation;
+                const entt::entity batchFighters[2] = { characterEntity, dummyEntity };
+                for (int side = 0; side < 2; ++side)
+                {
+                    const int health = registry.get<Game::Health>(batchFighters[side]).current;
+                    observation.health[side] = health;
+                    observation.knockedOut[side] =
+                        health <= 0 || registry.get<Game::FighterState>(batchFighters[side]).currentState == "KO";
+                }
+                if (batchRun.OnTick(observation, fightStats.Tracker()))
+                {
+                    if (batchRun.Active())
+                    {
+                        beginBatchJob();
+                    }
+                    else
+                    {
+                        finishBatch();
+                    }
+                }
+            }
+#endif
 
 #ifdef OMD_DEV_TOOLS
             if (captureRun)
@@ -2035,8 +2846,16 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             {
                 const DirectX::XMMATRIX facingCorrection = DirectX::XMMatrixRotationY(facingCorrectionRadians);
                 const DirectX::XMMATRIX groundingOffset = DirectX::XMMatrixTranslation(0.0f, groundingOffsetY, 0.0f);
+                // A held fighter is turned (its Transform's rotation) about its body centre, not
+                // about the feet; everyone else has an identity rotation, which makes this a no-op.
+                Engine::Transform positionOnly = registry.get<Engine::Transform>(entity);
+                const DirectX::XMVECTOR rollQuaternion = DirectX::XMLoadFloat4(&positionOnly.rotation);
+                positionOnly.rotation = { 0.0f, 0.0f, 0.0f, 1.0f };
+                const DirectX::XMMATRIX rollAboutCenter = DirectX::XMMatrixTranslation(0.0f, -Game::Tuning::kBodyPivotHeight, 0.0f) *
+                                                          DirectX::XMMatrixRotationQuaternion(rollQuaternion) *
+                                                          DirectX::XMMatrixTranslation(0.0f, Game::Tuning::kBodyPivotHeight, 0.0f);
                 const DirectX::XMMATRIX worldTransform =
-                    facingCorrection * Engine::ComputeWorldMatrix(registry.get<Engine::Transform>(entity)) * groundingOffset;
+                    facingCorrection * rollAboutCenter * Engine::ComputeWorldMatrix(positionOnly) * groundingOffset;
                 DirectX::XMFLOAT4X4 worldForGpu;
                 DirectX::XMStoreFloat4x4(&worldForGpu, DirectX::XMMatrixTranspose(worldTransform));
                 Renderer::Buffer::Update(drawItem.worldBuffer, &worldForGpu, sizeof(worldForGpu));
@@ -2352,6 +3171,16 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             // without a manual Reset after every knockout.
             ImGui::Checkbox("Dummy undying (auto-revive after KO)", &dummyUndying);
 #if defined(OMD_PROTOTYPE)
+            // A grab begun while the dummy has just got up is answered after a set reaction time.
+            ImGui::Checkbox("Dummy reacts to a wake-up grab", &dummyGrabReact);
+            if (dummyGrabReact)
+            {
+                static const char* kReactNames[] = { "Poke (punch)", "Jump out + strike" };
+                ImGui::Combo("Reaction", &dummyGrabReactMode, kReactNames, IM_ARRAYSIZE(kReactNames));
+                ImGui::SliderInt("Reaction time (ticks after the grab begins)", &dummyGrabReactTicks, 2, 34);
+            }
+#endif
+#if defined(OMD_PROTOTYPE)
             ImGui::SeparatorText("Prototype");
             if (ImGui::Button("Restart in demo mode"))
             {
@@ -2398,6 +3227,9 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                 ImGui::SliderFloat("Recorded hit level", &sfxCues.categories.ownHitVolume, 0.0f, 3.0f);
                 ImGui::SliderFloat("Recorded whiff level", &sfxCues.categories.ownWhiffVolume, 0.0f, 3.0f);
                 ImGui::SliderFloat("Recorded voice level", &sfxCues.categories.ownVoiceVolume, 0.0f, 3.0f);
+                ImGui::SliderFloat("Perfect-block callout level", &sfxCues.categories.parryVolume, 0.0f, 3.0f);
+                ImGui::SliderFloat("Fireball voice level", &sfxCues.categories.fireballVoiceVolume, 0.0f, 3.0f);
+                ImGui::SliderFloat("Grab / slam voice level", &sfxCues.categories.grabVolume, 0.0f, 3.0f);
                 ImGui::SliderFloat("Voice chance (light/medium)", &sfxCues.categories.voiceChance, 0.0f, 1.0f);
                 ImGui::SliderFloat("Voice chance (heavy)", &sfxCues.categories.heavyVoiceChance, 0.0f, 1.0f);
                 ImGui::SliderFloat("Recorded K.O. level", &sfxCues.categories.ownKoVolume, 0.0f, 3.0f);
@@ -2431,6 +3263,10 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
                     {
                         aiSimulation = false;
                     }
+                }
+                if (ImGui::Button("Match setup - best of three (F8)") && !matchSession.Active())
+                {
+                    openMatchSetup();
                 }
                 int seed = static_cast<int>(aiSeed);
                 if (ImGui::InputInt("Seed", &seed))
@@ -2896,7 +3732,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         }
 
         if (Renderer::RenderTasks::DoFrame(
-                viewProjection, primaryContentUI, debugSectionUI, extraWindowsUI, captureDebugUIVisible && !menuActive,
+                viewProjection, primaryContentUI, debugSectionUI, extraWindowsUI, captureDebugUIVisible && !menuActive && !matchSession.Active(),
                 // The readout is part of the debug UI in live play (hidden with it); scripted
                 // capture runs always carry it, since their frames have the debug UI off.
                 ((captureRun || captureDebugUIVisible) && !menuActive) ? Engine::FrameCapture::AnnotationText() : nullptr, hudUI))

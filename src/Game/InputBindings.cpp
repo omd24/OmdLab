@@ -111,6 +111,10 @@ namespace Game
         special.primaryKey = 'I';
         special.gamepadInput = Engine::GamepadInput::ButtonY;
 
+        auto& grab = bindings.buttons[static_cast<size_t>(FighterButton::Grab)];
+        grab.primaryKey = 'O';
+        grab.gamepadInput = Engine::GamepadInput::ButtonA;
+
         bindings.axis.negativeKey = 'A';
         bindings.axis.positiveKey = 'D';
         bindings.axis.gamepadNegative = Engine::GamepadInput::DpadLeft;
@@ -129,6 +133,7 @@ namespace Game
         if (name == "Block") return FighterButton::Block;
         if (name == "Run") return FighterButton::Run;
         if (name == "Special") return FighterButton::Special;
+        if (name == "Grab") return FighterButton::Grab;
         return std::nullopt;
     }
 
@@ -144,7 +149,7 @@ namespace Game
         // Same-order names as the FighterButton enum, for readable log messages only - not used
         // for parsing (ParseFighterButtonName already owns that mapping).
         static constexpr std::array<const char*, static_cast<size_t>(FighterButton::Count)> kButtonNames = {
-            "Jump", "Crouch", "Punch", "Kick", "Block", "Run", "Special" };
+            "Jump", "Crouch", "Punch", "Kick", "Block", "Run", "Special", "Grab" };
 
         // Built up in a local copy, only committed to outBindings once every expected row has
         // been found well-formed - see this function's own header comment for why.

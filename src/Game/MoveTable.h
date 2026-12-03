@@ -66,6 +66,7 @@ namespace Game
         std::string displayName;
         std::string animationClip; // References an Asset::Clip by name.
         std::string inputButton;   // Matches a Game::FighterButton's name (see InputBindings.h).
+        std::string modifierButton; // Optional: a button that must also be held (a modified move wins over the plain one).
         MoveStance stance = MoveStance::Ground; // Authored as "stance ground|air".
         uint32_t startupFrames = 0;
         uint32_t activeFrames = 0;
@@ -74,6 +75,10 @@ namespace Game
         uint32_t onBlockStunFrames = 0;
         int32_t damage = 0;
         GuardHeight guardHeight = GuardHeight::Mid;
+        // A throw (guardHeight throw) that connects holds the victim until this move frame, then
+        // slams it: damage and a knockdown. Authored as `grabSlam <frame>` (raw clip frames, scaled
+        // like the other frame counts); 0 for every other move.
+        uint32_t grabSlamFrames = 0;
         std::vector<MoveHitboxDef> hitboxes;
         std::vector<CombatDsl::Cancel> cancels;
 

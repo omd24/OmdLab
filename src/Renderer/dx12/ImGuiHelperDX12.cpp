@@ -5,6 +5,7 @@
 #include "Foundation/Log.h"
 #include "Foundation/Window.h"
 
+#include <algorithm>
 #include <d3d12.h>
 #include <vector>
 #include <wrl/client.h>
@@ -119,6 +120,10 @@ namespace Renderer
     {
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
+        // The built-in font is a fixed 13 pixels: scale it with the window height so text stays
+        // readable on large windows and high-resolution monitors (1.0 up to 1080 pixels high, so
+        // smaller windows look as before).
+        ImGui::GetStyle().FontScaleMain = std::clamp(ImGui::GetIO().DisplaySize.y / 1080.0f, 1.0f, 4.0f);
         ImGui::NewFrame();
     }
 

@@ -28,6 +28,8 @@ namespace Game
         float velocityX = 0.0f;
         uint32_t ticksRemaining = 0;
         size_t slot = 0; // Index into ProjectileSystem::drawItems.
+        bool slow = false; // Thrown from a held cast: slower, and it may be followed by a fast one.
+        bool smoke = false; // The no-damage smoke (Crouch + Special).
     };
 
     // Present on any fighter that can launch a projectile.
@@ -52,6 +54,18 @@ namespace Game
     // Copies the fireball cast + its projectile data entries from `source` into `target`
     // (field-by-field, since a move holding cancels is not copyable).
     void CopyFireballMoves(const MoveTable& source, MoveTable& target);
+
+    // Switches a fighter's fireball cast between its authored timing and a quicker one (shorter
+    // startup and recovery). The authored values are remembered the first time a table is seen,
+    // so the call can be repeated per fight.
+    // TODO(OM): replace with data-driven move modifiers (per-fighter overrides applied on top of
+    // the move table).
+    void SetFastFireball(MoveTable& table, bool fast);
+
+    // Scales a fighter's damage from the authored values: ordinary moves and the fireball by their
+    // own factors (1 = authored). Remembers the authored values per table, like SetFastFireball.
+    // TODO(OM): replace with per-fighter stat modifiers applied at hit resolution.
+    void SetDamageScale(MoveTable& table, float normalScale, float fireballScale, float throwScale = 1.0f);
 
     // Once per fixed tick, after fighters have updated and before collisions resolve:
     // despawns projectiles whose hit was consumed (or that expired/left the stage), advances

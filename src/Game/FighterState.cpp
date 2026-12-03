@@ -1,5 +1,6 @@
 #include "FighterState.h"
 
+#include "CombatTuning.h"
 #include "GameConstants.h"
 #include "InputBindings.h"
 #include "Asset/Model.h"
@@ -14,6 +15,8 @@
 #include <unordered_map>
 #include <vector>
 
+using namespace Game::Tuning; // The push-back, block and damage numbers (CombatTuning.h).
+
 namespace
 {
     // Global, single-stage gravity for Jump's closed-form arc - not per-character/authored,
@@ -24,21 +27,6 @@ namespace
     // own length. Scaled by kCombatSpeedMultiplier so airtime tracks the global clip-speed
     // lever. Eyeball-tuned - adjust this or jumpSpeed to retune (g = 8*peakHeight/airtime^2).
     constexpr float kGravity = 18.0f * Game::kCombatSpeedMultiplier;
-
-    // Total push-back distances, queued into FighterState::pushbackRemaining the tick HitStun
-    // is entered and eased out over the next several ticks (see kPushbackDecayPerTick below) -
-    // not applied as one instant displacement, which read as an unnatural teleport-style snap
-    // when first tried. Eyeball-tuned starting points, same "adjust the constant to change
-    // feel" precedent as kGravity above.
-    constexpr float kHitPushbackDistance = 0.35f;     // Defender, on a real (unblocked) hit.
-    constexpr float kBlockPushbackDistance = 0.45f;   // Defender, on block - a bit more than a hit, standard "pushblock" spacing incentive.
-    constexpr float kBlockChipFraction = 0.25f;       // Share of a blocked hit's damage the defender still takes.
-    constexpr float kAttackerRecoilDistance = 0.1f;   // Attacker, same distance regardless of hit/block.
-    // Fraction of pushbackRemaining applied each tick - an ease-out (biggest step first,
-    // tapering toward zero), not a fixed-duration slide. At 60Hz this covers ~90% of the total
-    // distance within about 6 ticks (~100ms) - fast enough to read as a reaction to the hit,
-    // not a lingering slide.
-    constexpr float kPushbackDecayPerTick = 0.35f;
 
     int32_t FindClipIndex(const std::vector<Asset::Clip>& clips, const std::string& name)
     {
@@ -270,6 +258,9 @@ namespace
     {
         if (targetState == "HitStun") return 0.04f;
         if (targetState == "KO") return 0.03f;
+        if (targetState == "Grabbed") return 0.05f;
+        if (targetState == "Knockdown") return 0.04f;
+        if (targetState == "GetUp") return 0.05f;
         if (targetState == "Attack") return 0.05f;
         if (targetState == "Jump") return 0.06f;
         return 0.10f; // Idle / Walk / Run
@@ -422,6 +413,41 @@ namespace
         };
     }
 
+    // World position of the named joint of `clipName` sampled at `clipTimeSeconds`, for a fighter with
+    // `entityTransform` facing `facingRight`. With a zero-position transform and groundingOffsetY = 0 the
+    // result is the joint relative to the fighter's own root. (The same joint -> world path as
+    // ResolveHitboxOffset, by name.)
+    DirectX::XMFLOAT3 JointWorldPosition(
+        const Asset::Model& model, const std::vector<Asset::Clip>& availableClips, const std::string& clipName, float clipTimeSeconds,
+        const char* jointName, float baseFacingCorrectionRadians, bool facingRight, float groundingOffsetY, const Engine::Transform& entityTransform)
+    {
+        int32_t joint = -1;
+        for (size_t i = 0; i < model.nodes.size(); ++i)
+        {
+            if (model.nodes[i].name == jointName)
+            {
+                joint = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        const int32_t clipIndex = FindClipIndex(availableClips, clipName);
+        if (joint < 0 || clipIndex < 0)
+        {
+            return { entityTransform.position.x, entityTransform.position.y + groundingOffsetY, entityTransform.position.z };
+        }
+        const Asset::Clip& clip = availableClips[static_cast<size_t>(clipIndex)];
+        const float t = clip.durationSeconds > 0.0f ? std::clamp(clipTimeSeconds, 0.0f, clip.durationSeconds) : 0.0f;
+        const std::vector<DirectX::XMMATRIX> nodeWorldTransforms = Engine::EvaluateNodeWorldTransforms(model, DirectX::XMMatrixIdentity(), &clip, t);
+        const DirectX::XMMATRIX facingCorrection =
+            DirectX::XMMatrixRotationY(baseFacingCorrectionRadians + (facingRight ? 0.0f : DirectX::XM_PI));
+        const DirectX::XMMATRIX jointToWorld =
+            nodeWorldTransforms[static_cast<size_t>(joint)] * facingCorrection * Engine::ComputeWorldMatrix(entityTransform);
+        DirectX::XMFLOAT3 position;
+        DirectX::XMStoreFloat3(&position, DirectX::XMVector3TransformCoord(DirectX::XMVectorZero(), jointToWorld));
+        position.y += groundingOffsetY;
+        return position;
+    }
+
     // Sets up FighterState for having just entered a state - shared by both the states.combat
     // transition path and the in-Attack cancel path below, since a cancel is "leave one move,
     // enter another" without a state change, which needs almost the same bookkeeping as a real
@@ -431,6 +457,14 @@ namespace
         state.framesInState = 0;
         state.framesInMove = 0;
         state.moveHitConfirmed = false;
+        state.staggered = false;
+        state.staggerTicksRemaining = 0;
+        state.throwConnected = false;
+        state.throwWhiffed = false;
+        state.fireballDecided = false;
+        state.fireballSlow = false;
+        state.slowCastTick = 0;
+        state.smoked = false;
         state.activeMoveId = moveId;
         state.stateDurationFrames = 0;
         if (!moveId.empty())
@@ -466,6 +500,8 @@ namespace
         // getting interrupted out of Jump early (hit mid-air -> HitStun) would otherwise leave the
         // character stuck at whatever height it was hit at.
         transform.position.y = 0.0f;
+        transform.rotation = { 0.0f, 0.0f, 0.0f, 1.0f }; // Only a held fighter is turned (below).
+        transform.position.z = 0.0f;                     // ...and only a held fighter leaves the fighting plane.
 
         // World-X velocity for this tick. World +X is only "forward" while facing right - any
         // state whose meaning is "toward the opponent" (Run, an attack's lunge) or that picks a
@@ -485,6 +521,8 @@ namespace
         // attack clip stops being sampled and the pose crossfades to idle across the remaining
         // recovery - see the animator-drive section below.
         bool recoveryBlendOut = false;
+        // A whiffed throw eases back to idle over its whole (long) recovery instead of the usual short fade.
+        bool slowRecoveryBlend = false;
         // The aerial counterpart of the above: once an aerial move's strike is spent, the pose
         // crossfades to the jump pose (at the arc's current phase) instead of to standing idle,
         // over the remaining recovery. clipBlendSeconds is the crossfade length used when the
@@ -575,7 +613,12 @@ namespace
                     motionFrames = activeMove->startupFrames + std::max<uint32_t>(1u, activeMove->timingSnapFrames) +
                                     activeMove->timingOutFrames;
                 }
-                if (state.framesInMove >= motionFrames && state.stateDurationFrames > motionFrames)
+                if (state.throwWhiffed && !characterDefinition.locomotionBlendSpace.samples.empty())
+                {
+                    recoveryBlendOut = true;
+                    slowRecoveryBlend = true;
+                }
+                else if (state.framesInMove >= motionFrames && state.stateDurationFrames > motionFrames)
                 {
                     if (activeMove->stance == Game::MoveStance::Air)
                     {
@@ -608,7 +651,7 @@ namespace
         }
         else if (state.currentState == "KO")
         {
-            clipName = "ko";
+            clipName = state.koFromSlam ? "knockdown_slam" : "ko";
             // Settle-to-ground ramp. The retargeted "ko" clip keeps its root joint at standing
             // hip height through the whole fall, so without this the body finishes lying in
             // mid-air. Ease position.y from 0 to koDropOffsetY across framesInState in
@@ -616,7 +659,7 @@ namespace
             // there - set directly like Jump's own position.y, overriding the grounded-by-
             // default reset above. koDropOffsetY == 0 leaves KO untouched; an empty/inverted
             // window degrades to an instant step at koDropStartFrame.
-            if (characterDefinition.koDropOffsetY != 0.0f)
+            if (!state.koFromSlam && characterDefinition.koDropOffsetY != 0.0f)
             {
                 const uint32_t f = state.framesInState;
                 float progress = 1.0f;
@@ -633,6 +676,76 @@ namespace
                 }
                 transform.position.y = characterDefinition.koDropOffsetY * progress;
             }
+        }
+
+        else if (state.currentState == "Grabbed")
+        {
+            clipName = "hit_reaction"; // A limp pose while carried.
+            const Engine::Transform* grabberTransform =
+                (state.grabbedBy != entt::null && registry.valid(state.grabbedBy)) ? registry.try_get<Engine::Transform>(state.grabbedBy) : nullptr;
+            const Game::FighterState* grabberState =
+                (state.grabbedBy != entt::null && registry.valid(state.grabbedBy)) ? registry.try_get<Game::FighterState>(state.grabbedBy) : nullptr;
+            if (grabberTransform != nullptr && grabberState != nullptr)
+            {
+                const float u = state.stateDurationFrames > 0
+                                    ? std::clamp(static_cast<float>(state.framesInState) / static_cast<float>(state.stateDurationFrames), 0.0f, 1.0f)
+                                    : 1.0f;
+                const float side = grabberState->facingRight ? 1.0f : -1.0f;
+                // Flipped upside down over the first third of the hold (the legs swing up on the far
+                // side), held, then brought back down to horizontal over the last fifth: the slam.
+                const float flip = SmoothStep01(u / 0.35f);
+                const float down = SmoothStep01((u - 0.8f) / 0.2f);
+                const float roll = side * DirectX::XM_PI * (flip - 0.5f * down);
+
+                // The grabber's hands, in the pose its own animation is showing right now.
+                const Game::MoveDefinition* grabMove = characterDefinition.moveTable.FindById(grabberState->activeMoveId);
+                const std::string grabClipName = grabMove != nullptr ? grabMove->animationClip : std::string("grab_slam");
+                const int32_t grabClipIndex = FindClipIndex(availableClips, grabClipName);
+                const int32_t victimClipIndex = FindClipIndex(availableClips, "hit_reaction");
+                if (grabClipIndex >= 0 && victimClipIndex >= 0)
+                {
+                    const Asset::Clip& grabClip = availableClips[static_cast<size_t>(grabClipIndex)];
+                    const float grabSeconds = ComputeClipSeconds(grabClip, grabberState->framesInState, true, grabMove);
+                    const auto hand = [&](const char* jointName)
+                    {
+                        return JointWorldPosition(
+                            characterModel, availableClips, grabClipName, grabSeconds, jointName, characterDefinition.facingCorrectionRadians,
+                            grabberState->facingRight, characterDefinition.groundingOffsetY, *grabberTransform);
+                    };
+                    const DirectX::XMFLOAT3 left = hand("LeftHand_010");
+                    const DirectX::XMFLOAT3 right = hand("RightHand_014");
+                    const float targetX = 0.5f * (left.x + right.x);
+                    const float targetY = 0.5f * (left.y + right.y);
+
+                    // The held fighter's neck, in its own pose and relative to its own root, then the
+                    // root placed so that (after the roll about the body centre) the neck is exactly
+                    // at the hands: at any roll the victim stays glued to the grabber's hands.
+                    const Asset::Clip& victimClip = availableClips[static_cast<size_t>(victimClipIndex)];
+                    const float victimSeconds = (0.25f + 0.3f * u) * victimClip.durationSeconds;
+                    const DirectX::XMFLOAT3 neck = JointWorldPosition(
+                        characterModel, availableClips, "hit_reaction", victimSeconds, "Neck_04", characterDefinition.facingCorrectionRadians,
+                        state.facingRight, 0.0f, Engine::Transform{});
+                    const float cs = std::cos(roll);
+                    const float sn = std::sin(roll);
+                    const float relX = neck.x;
+                    const float relY = neck.y - kBodyPivotHeight;
+                    const float rolledX = relX * cs - relY * sn;
+                    const float rolledY = relX * sn + relY * cs;
+                    transform.position.z = grabberTransform->position.z + kGrabDepthOffset;
+                    transform.position.x = targetX - rolledX;
+                    transform.position.y = targetY - characterDefinition.groundingOffsetY - kBodyPivotHeight - rolledY;
+                }
+                const DirectX::XMVECTOR q = DirectX::XMQuaternionRotationAxis(DirectX::XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), roll);
+                DirectX::XMStoreFloat4(&transform.rotation, q);
+            }
+        }
+        else if (state.currentState == "Knockdown")
+        {
+            clipName = state.hitReactionClip.empty() ? "knockdown_slam" : state.hitReactionClip;
+        }
+        else if (state.currentState == "GetUp")
+        {
+            clipName = "stand_up";
         }
 
         // A jump arc in progress - shared by Jump and an aerial Attack, which carry the same arc
@@ -711,7 +824,8 @@ namespace
             const float recoverySeconds = static_cast<float>(state.stateDurationFrames - state.framesInMove) *
                                             Engine::FixedTimestepAccumulator::kFixedDeltaSeconds;
             const float blendSeconds =
-                std::clamp(recoverySeconds, kMinRecoveryBlendSeconds, kMaxRecoveryBlendSeconds);
+                slowRecoveryBlend ? std::max(recoverySeconds, kMinRecoveryBlendSeconds)
+                                  : std::clamp(recoverySeconds, kMinRecoveryBlendSeconds, kMaxRecoveryBlendSeconds);
             animator.PlayBlendSpace(characterModel, availableClips, &space, blendSeconds);
             DriveLocomotion(animator, space, availableClips, 0.0f);
         }
@@ -732,7 +846,8 @@ namespace
                 // An aerial move's recovery blend (above) shows the jump pose too, so it takes the
                 // same arc-phase path.
                 const bool jumpArc = (state.currentState == "Jump" || airRecoveryBlend) && state.airTotalFrames > 0;
-                const bool loopClip = state.currentState != "KO" && !jumpArc;
+                const bool loopClip = state.currentState != "KO" && state.currentState != "Grabbed" && state.currentState != "Knockdown" &&
+                                      state.currentState != "GetUp" && !jumpArc;
                 animator.PlayClip(characterModel, availableClips, clipIndex, loopClip, clipBlendSeconds);
                 if (jumpArc && state.jumpClip == "jump_in_place")
                 {
@@ -771,7 +886,19 @@ namespace
                         static_cast<float>(state.airFrames) / static_cast<float>(state.airTotalFrames), 0.0f, 1.0f);
                     animator.SetTime(phase * clip.durationSeconds);
                 }
-                else if (state.currentState == "HitStun" && state.stateDurationFrames > 0)
+                else if ((state.currentState == "Knockdown" || state.currentState == "GetUp") && state.stateDurationFrames > 0)
+                {
+                    // The whole clip fitted to the state's length.
+                    const float u = std::clamp(static_cast<float>(state.framesInState) / static_cast<float>(state.stateDurationFrames), 0.0f, 1.0f);
+                    animator.SetTime(u * clip.durationSeconds * 0.99f);
+                }
+                else if (state.currentState == "Grabbed" && state.stateDurationFrames > 0)
+                {
+                    // A slow drift through the limp part of the flinch while carried.
+                    const float u = std::clamp(static_cast<float>(state.framesInState) / static_cast<float>(state.stateDurationFrames), 0.0f, 1.0f);
+                    animator.SetTime((0.25f + 0.3f * u) * clip.durationSeconds);
+                }
+                else if (state.currentState == "HitStun" && state.stateDurationFrames > 0 && !state.smoked)
                 {
                     // Fitted to the stun (see AnalyzeReactionClip) so the flinch peaks early and
                     // has settled by the time the state ends. Analysed once per clip.
@@ -782,6 +909,10 @@ namespace
                         found = reactionTimings.emplace(clip.name, AnalyzeReactionClip(characterModel, clip)).first;
                     }
                     animator.SetTime(ReactionClipSeconds(found->second, state.framesInState, state.stateDurationFrames));
+                }
+                else if (state.currentState == "KO" && state.koFromSlam)
+                {
+                    animator.SetTime(ComputeClipSeconds(clip, std::min(state.framesInState, kSlamKoHoldFrames), false, activeMove));
                 }
                 else
                 {
@@ -891,21 +1022,33 @@ namespace Game
     {
         const Engine::InputCommand& latest = inputHistory.Latest();
         const MoveStance wantedStance = airborne ? MoveStance::Air : MoveStance::Ground;
-        for (const MoveDefinition& move : characterDefinition.moveTable.moves)
+        // Moves with a held modifier button (Crouch + Kick) are considered first, then the plain ones.
+        for (int pass = 0; pass < 2; ++pass)
         {
-            if (move.stance != wantedStance)
+            for (const MoveDefinition& move : characterDefinition.moveTable.moves)
             {
-                continue;
-            }
-            const std::optional<FighterButton> button = ParseFighterButtonName(move.inputButton);
-            if (!button.has_value())
-            {
-                continue;
-            }
-            const Engine::ButtonState& buttonState = latest.buttons[static_cast<size_t>(*button)];
-            if (buttonState.pressedThisTick)
-            {
-                return move.id;
+                if (move.stance != wantedStance || move.modifierButton.empty() != (pass == 1))
+                {
+                    continue;
+                }
+                const std::optional<FighterButton> button = ParseFighterButtonName(move.inputButton);
+                if (!button.has_value())
+                {
+                    continue;
+                }
+                if (pass == 0)
+                {
+                    const std::optional<FighterButton> modifier = ParseFighterButtonName(move.modifierButton);
+                    if (!modifier.has_value() || !latest.buttons[static_cast<size_t>(*modifier)].held)
+                    {
+                        continue;
+                    }
+                }
+                const Engine::ButtonState& buttonState = latest.buttons[static_cast<size_t>(*button)];
+                if (buttonState.pressedThisTick)
+                {
+                    return move.id;
+                }
             }
         }
         return std::nullopt;
@@ -914,6 +1057,25 @@ namespace Game
     void UpdateFighterState(entt::registry& registry, entt::entity entity, const FighterUpdateInput& input)
     {
         FighterState& state = registry.get<FighterState>(entity);
+
+        if (state.throwImmuneTicks > 0)
+        {
+            --state.throwImmuneTicks;
+        }
+        if (state.punishWindowTicks > 0)
+        {
+            --state.punishWindowTicks;
+        }
+
+        // Counted every tick, hitstop included: the guard timing is the player's, not the clock's.
+        if (input.thisTickInput.buttons[static_cast<size_t>(FighterButton::Block)].held)
+        {
+            state.blockHeldTicks = std::min<uint32_t>(state.blockHeldTicks + 1, 1000u);
+        }
+        else
+        {
+            state.blockHeldTicks = 0;
+        }
 
         // Impact hitstop: while frozen, this fighter's whole tick is a no-op except for burning
         // down the counter. Every clock stays put - framesInState/framesInMove don't advance,
@@ -925,6 +1087,36 @@ namespace Game
         {
             --state.hitStopRemaining;
             return;
+        }
+
+        // A staggered attacker (its strike was perfectly blocked) recovers at half speed: every
+        // other tick is lost, so the whole move visibly drags.
+        if (state.staggerTicksRemaining > 0)
+        {
+            --state.staggerTicksRemaining;
+            if ((state.staggerTicksRemaining & 1u) != 0u)
+            {
+                return;
+            }
+        }
+
+        // A fireball cast: held past the threshold it becomes a slow cast, which plays in slow motion
+        // up to the release (the tell for the opponent) - a tap stays the normal, fast one.
+        if (state.currentState == "Attack" && state.activeMoveId == "fireball")
+        {
+            if (const MoveDefinition* cast = input.characterDefinition.moveTable.FindById("fireball"))
+            {
+                const uint32_t releaseFrame = cast->startupFrames + (cast->timingCurveActive ? cast->timingSnapFrames : 0u);
+                if (!state.fireballDecided && state.framesInMove >= kFireballHoldTicks)
+                {
+                    state.fireballDecided = true;
+                    state.fireballSlow = input.thisTickInput.buttons[static_cast<size_t>(FighterButton::Special)].held;
+                }
+                if (state.fireballSlow && state.framesInMove < releaseFrame && (++state.slowCastTick % kSlowCastSkipEvery) == 0)
+                {
+                    return;
+                }
+            }
         }
 
         // Attacker-side bookkeeping for cancels: did THIS entity's hitbox land a hit last tick?
@@ -996,6 +1188,9 @@ namespace Game
             }
         }
 
+        // A throw that connected: the fighter is caught (a separate transition from being hit).
+        const bool grabHit = wasHitThisTick && attackingMove != nullptr && attackingMove->guardHeight == GuardHeight::Throw;
+
         // An airborne fighter selects from the aerial moves, and only until it has used its one
         // aerial move this jump (see FighterState::airAttackUsed).
         const bool airborneNow = state.IsAirborne();
@@ -1033,7 +1228,8 @@ namespace Game
                     const MoveDefinition* move = input.characterDefinition.moveTable.FindById(state.activeMoveId);
                     return move != nullptr && move->stance == MoveStance::Air && !airborneNow;
                 }
-                if (name == "wasHit") return wasHitThisTick;
+                if (name == "wasHit") return wasHitThisTick && !grabHit;
+                if (name == "wasGrabbed") return grabHit && !state.IsAirborne() && state.throwImmuneTicks == 0;
                 if (name == "healthDepleted") return registry.get<Health>(entity).current <= 0;
                 // True once a fixed-duration state (Attack: the active move's own frame count;
                 // HitStun: the attacking move's stun frames, set at hit time) has run its course.
@@ -1110,6 +1306,85 @@ namespace Game
                             std::round(totalAirtimeSeconds / Engine::FixedTimestepAccumulator::kFixedDeltaSeconds));
                         state.airAttackUsed = false;
                     }
+                    else if (state.currentState == "Grabbed" && attackingMove != nullptr)
+                    {
+                        EnterState(state, input.characterDefinition, "");
+                        state.grabbedBy = attackingEntity;
+                        state.pendingGrabDamage = attackingMove->damage;
+                        const FighterState* grabber = registry.try_get<FighterState>(attackingEntity);
+                        const uint32_t grabberFrame = grabber != nullptr ? grabber->framesInMove : 0u;
+                        // Held until the grabber's move reaches its slam frame.
+                        state.stateDurationFrames =
+                            attackingMove->grabSlamFrames > grabberFrame + 8u ? attackingMove->grabSlamFrames - grabberFrame : 8u;
+                        state.hitReactionClip = "hit_reaction";
+                        state.lastHitKind = HitKind::Normal;
+                        state.lastHitBlocked = false;
+                        state.lastHitPerfectBlock = false;
+                        state.pushbackRemaining = 0.0f;
+                        state.hitStopRemaining = kGrabConnectHitStop;
+                        if (FighterState* grabberState = registry.try_get<FighterState>(attackingEntity))
+                        {
+                            grabberState->hitStopRemaining = kGrabConnectHitStop;
+                            grabberState->pushbackRemaining = 0.0f;
+                            grabberState->throwConnected = true;
+                        }
+                    }
+                    else if (state.currentState == "Knockdown")
+                    {
+                        const bool fromGrab = previousState == "Grabbed";
+                        EnterState(state, input.characterDefinition, "");
+                        if (fromGrab)
+                        {
+                            // The slam lands: the damage, a heavy freeze for both, and the knockdown.
+                            Health& slammed = registry.get<Health>(entity);
+                            slammed.current = std::max(0, slammed.current - state.pendingGrabDamage);
+                            state.pendingGrabDamage = 0;
+                            ++state.slamCount;
+                            state.hitReactionClip = "knockdown_slam";
+                            state.stateDurationFrames = kKnockdownFrames;
+                            state.hitStopRemaining = kSlamHitStop;
+                            if (state.grabbedBy != entt::null && registry.valid(state.grabbedBy))
+                            {
+                                if (FighterState* grabberState = registry.try_get<FighterState>(state.grabbedBy))
+                                {
+                                    grabberState->hitStopRemaining = kSlamHitStop;
+                                    // Lands clear of the grabber instead of inside its crouch.
+                                    registry.get<Engine::Transform>(entity).position.x += (grabberState->facingRight ? 1.0f : -1.0f) * kSlamLandingShift;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            state.hitReactionClip = "knockdown";
+                            state.stateDurationFrames = kKnockdownFrames + 30u;
+                        }
+                        state.grabbedBy = entt::null;
+                    }
+                    else if (state.currentState == "GetUp")
+                    {
+                        EnterState(state, input.characterDefinition, "");
+                        state.hitReactionClip = "stand_up";
+                        state.stateDurationFrames = kGetUpFrames;
+                    }
+                    else if (state.currentState == "KO")
+                    {
+                        EnterState(state, input.characterDefinition, "");
+                        state.koFromSlam = previousState == "Knockdown";
+                    }
+                    else if (previousState == "Attack" && state.currentState == "Idle" && state.punishWindowTicks > 0)
+                    {
+                        // A perfectly blocked attacker whose move has run out inside its punish window does not stand
+                        // there: it is visibly stunned (the flinch pose) until the window closes.
+                        state.currentState = "HitStun";
+                        EnterState(state, input.characterDefinition, "");
+                        state.hitReactionClip = "hit_reaction";
+                        state.stateDurationFrames = state.punishWindowTicks;
+                    }
+                    else if (previousState == "GetUp" && state.currentState == "Idle")
+                    {
+                        EnterState(state, input.characterDefinition, "");
+                        state.throwImmuneTicks = kGrabWakeUpImmunityTicks;
+                    }
                     else if (state.currentState == "HitStun" && attackingMove != nullptr)
                     {
                         // Damage/stun-duration/reaction-clip are applied here, as a one-time side
@@ -1121,22 +1396,53 @@ namespace Game
                         // into itself now (a combo's later hits need it), so this block runs again
                         // exactly once per genuinely new hit, including one landing while still in
                         // HitStun from the previous one.
-                        const bool wasBlocking =
-                            previousState != "Run" && input.thisTickInput.buttons[static_cast<size_t>(FighterButton::Block)].held;
+                        const bool isSmoke = attackingMove->id == "smoke_projectile";
+                        const bool wasBlocking = previousState != "Run" && attackingMove->guardHeight != GuardHeight::Unblockable &&
+                                                 state.punishWindowTicks == 0 && input.thisTickInput.buttons[static_cast<size_t>(FighterButton::Block)].held;
                         {
                             const FighterState* attackerForLog = registry.try_get<FighterState>(attackingEntity);
                             const Engine::Transform* attackerPos = registry.try_get<Engine::Transform>(attackingEntity);
                             const Engine::Transform& defenderPos = registry.get<Engine::Transform>(entity);
                             Foundation::Log::Write(
                                 Foundation::Log::Severity::Info, "Hit",
-                                "%s hit by '%s' (attacker %s%s%s f%u, dx=%.2f dy=%.2f)%s", previousState.c_str(), attackingMove->id.c_str(),
+                                "%s hit by '%s' (attacker %s%s%s f%u, dx=%.2f dy=%.2f)%s guard=%u", previousState.c_str(), attackingMove->id.c_str(),
                                 attackerForLog != nullptr ? attackerForLog->currentState.c_str() : "projectile",
                                 attackerForLog != nullptr ? " " : "", attackerForLog != nullptr ? attackerForLog->activeMoveId.c_str() : "",
                                 attackerForLog != nullptr ? attackerForLog->framesInMove : 0u,
                                 attackerPos != nullptr ? std::fabs(attackerPos->position.x - defenderPos.position.x) : -1.0f,
                                 attackerPos != nullptr ? attackerPos->position.y - defenderPos.position.y : 0.0f,
-                                wasBlocking ? " BLOCKED" : "");
+                                wasBlocking ? " BLOCKED" : "", state.blockHeldTicks);
                         }
+                        // What the defender was doing at the moment of impact, read before
+                        // EnterState resets it: mid-attack is a counter, in recovery a punish.
+                        HitKind hitKind = HitKind::Normal;
+                        if (previousState == "Attack")
+                        {
+                            if (state.staggered)
+                            {
+                                hitKind = HitKind::Punish;
+                            }
+                            else if (const MoveDefinition* defenderMove = input.characterDefinition.moveTable.FindById(state.activeMoveId))
+                            {
+                                hitKind = state.framesInMove < defenderMove->startupFrames + defenderMove->activeFrames
+                                              ? HitKind::Counter
+                                              : HitKind::Punish;
+                            }
+                        }
+                        else if (previousState == "Run" || previousState == "Jump")
+                        {
+                            // Caught while approaching (running in, or in the air): a counter too.
+                            hitKind = HitKind::Counter;
+                        }
+                        if (state.punishWindowTicks > 0)
+                        {
+                            hitKind = HitKind::Punish; // Caught inside the punish window.
+                        }
+                        const bool perfectBlock = wasBlocking && state.blockHeldTicks <= kPerfectBlockWindowTicks;
+                        state.lastHitKind = (wasBlocking || isSmoke) ? HitKind::Normal : hitKind;
+                        state.lastHitBlocked = wasBlocking;
+                        state.lastHitPerfectBlock = perfectBlock;
+
                         EnterState(state, input.characterDefinition, "");
 
                         // Impact hitstop - freeze both fighters for the attacking move's authored
@@ -1174,22 +1480,55 @@ namespace Game
                             const float pushDir = attackerFacingState != nullptr
                                                       ? (attackerFacingState->facingRight ? 1.0f : -1.0f)
                                                       : (defenderTransform.position.x >= attackerTransform->position.x ? 1.0f : -1.0f);
-                            const float defenderPushDistance = wasBlocking ? kBlockPushbackDistance : kHitPushbackDistance;
-                            state.pushbackRemaining = pushDir * defenderPushDistance;
+                            state.stringLinks = previousState == "HitStun" ? state.stringLinks + 1u : 1u;
+                            float defenderPushDistance =
+                                wasBlocking ? (attackerFacingState == nullptr ? kProjectileBlockPushbackDistance : kBlockPushbackDistance)
+                                            : (attackerFacingState == nullptr ? kProjectileHitPushbackDistance : kHitPushbackDistance);
+                            if (attackerFacingState != nullptr)
+                            {
+                                // A fighter's string: more push per link, and a big one from the ender.
+                                defenderPushDistance *= 1.0f + kPushbackPerLink * static_cast<float>(state.stringLinks - 1u);
+                                if (attackingMove->id.find("heavy") != std::string::npos)
+                                {
+                                    defenderPushDistance *= kEnderPushbackScale;
+                                }
+                            }
+                            // Against a wall the part of the push that does not fit goes to the attacker instead.
+                            float wallExcess = 0.0f;
+                            {
+                                const float target = defenderTransform.position.x + pushDir * defenderPushDistance;
+                                const float overshoot = std::fabs(target) - kStageFighterLimit;
+                                if (overshoot > 0.0f && (target > 0.0f) == (pushDir > 0.0f) && attackerFacingState != nullptr)
+                                {
+                                    wallExcess = std::min(overshoot, defenderPushDistance);
+                                }
+                            }
+                            state.pushbackRemaining = pushDir * (defenderPushDistance - wallExcess);
                             if (FighterState* attackerState = registry.try_get<FighterState>(attackingEntity))
                             {
-                                attackerState->pushbackRemaining = -pushDir * kAttackerRecoilDistance;
+                                attackerState->pushbackRemaining = -pushDir * (kAttackerRecoilDistance + wallExcess);
                             }
                         }
 
                         if (wasBlocking)
                         {
                             state.stateDurationFrames = attackingMove->onBlockStunFrames;
+                            if (perfectBlock)
+                            {
+                                if (FighterState* staggeredAttacker = registry.try_get<FighterState>(attackingEntity))
+                                {
+                                    staggeredAttacker->staggerTicksRemaining = kPerfectBlockStaggerTicks;
+                                    staggeredAttacker->staggered = true;
+                                    staggeredAttacker->punishWindowTicks = kPerfectBlockPunishWindowTicks;
+                                }
+                                state.stateDurationFrames = std::max<uint32_t>(
+                                    1u, static_cast<uint32_t>(std::lround(static_cast<float>(attackingMove->onBlockStunFrames) * kPerfectBlockStunScale)));
+                            }
                             state.hitReactionClip = "block_hit";
                             // Chip damage: a blocked hit still costs a little health (a fraction
                             // of its damage, at least 1), so holding block forever is not a way
-                            // to never lose. It can finish a fighter.
-                            if (attackingMove->damage > 0)
+                            // to never lose. It can finish a fighter. A perfect block takes none.
+                            if (attackingMove->damage > 0 && !perfectBlock)
                             {
                                 Health& blockedHealth = registry.get<Health>(entity);
                                 const int chip = std::max(1, static_cast<int>(std::lround(static_cast<float>(attackingMove->damage) * kBlockChipFraction)));
@@ -1199,9 +1538,19 @@ namespace Game
                         else
                         {
                             Health& health = registry.get<Health>(entity);
-                            health.current = std::max(0, health.current - attackingMove->damage);
+                            const float damageScale = hitKind == HitKind::Punish ? kPunishDamageScale
+                                                      : hitKind == HitKind::Counter ? kCounterDamageScale
+                                                                                    : 1.0f;
+                            const int scaledDamage = static_cast<int>(std::lround(static_cast<float>(attackingMove->damage) * damageScale));
+                            health.current = std::max(0, health.current - scaledDamage);
                             state.stateDurationFrames = attackingMove->onHitStunFrames;
                             state.hitReactionClip = "hit_reaction";
+                            if (isSmoke)
+                            {
+                                state.hitReactionClip = "special_drunk_walk";
+                                state.smoked = true;
+                                state.pushbackRemaining = 0.0f;
+                            }
                         }
                     }
                     else
@@ -1303,6 +1652,28 @@ namespace Game
             if (std::fabs(state.pushbackRemaining) < 0.001f)
             {
                 state.pushbackRemaining = 0.0f;
+            }
+        }
+
+        // Smoked: stumbles toward the thrower, in a weaving walk (faster, slower, almost stopping).
+        if (state.smoked && state.currentState == "HitStun")
+        {
+            const float phase = static_cast<float>(state.framesInState) * (DirectX::XM_2PI / 48.0f);
+            const float speed = kSmokedStumbleSpeed * (0.55f + 0.9f * std::sin(phase));
+            registry.get<Engine::Transform>(entity).position.x +=
+                (state.facingRight ? 1.0f : -1.0f) * speed * Engine::FixedTimestepAccumulator::kFixedDeltaSeconds;
+        }
+
+        // A throw that ran past its strike window without catching anyone (out of range, or the target
+        // was in the air) does not play out the whole slam: it ends after a long, punishable recovery.
+        if (state.currentState == "Attack" && !state.throwConnected && !state.throwWhiffed)
+        {
+            const MoveDefinition* throwMove = input.characterDefinition.moveTable.FindById(state.activeMoveId);
+            if (throwMove != nullptr && throwMove->guardHeight == GuardHeight::Throw &&
+                state.framesInMove >= throwMove->startupFrames + throwMove->activeFrames + kGrabWhiffCutMargin)
+            {
+                state.throwWhiffed = true;
+                state.stateDurationFrames = state.framesInMove + kGrabWhiffRecoveryFrames;
             }
         }
 

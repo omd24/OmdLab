@@ -19,6 +19,16 @@ namespace Asset
 
 namespace Game
 {
+    // How a landed hit is classified by what the defender was doing when it arrived: a plain hit,
+    // a counter (the defender was mid-attack, in startup or active frames) or a punish (the
+    // defender was in the recovery of its own attack).
+    enum class HitKind
+    {
+        Normal,
+        Counter,
+        Punish,
+    };
+
     // Per-entity state-machine state - which of the shared states.combat states this fighter is
     // currently in, how long it's been there, and (while in "Attack") which move is playing and
     // how long into it. String-keyed to match the DSL's own generic state/move names - see
@@ -115,6 +125,43 @@ namespace Game
         // never matches a real attacker, so the very first hit always counts as new.
         entt::entity lastHitByAttacker = entt::null;
         uint32_t lastHitByAttackerInstanceId = 0;
+        // Consecutive ticks the Block button has been held (0 while released). A guard raised just
+        // before an impact (few ticks) is a perfect block.
+        uint32_t blockHeldTicks = 0;
+        // How the last hit this fighter took was resolved, set together with lastHitByAttacker.
+        HitKind lastHitKind = HitKind::Normal;
+        bool lastHitBlocked = false;
+        bool lastHitPerfectBlock = false;
+        // Set on an attacker whose strike was perfectly blocked: frozen for a while longer than the
+        // defender and open to a full punish until the attack ends.
+        bool staggered = false;
+        // Ticks left in which a staggered attacker recovers at half speed (every other tick lost).
+        uint32_t staggerTicksRemaining = 0;
+        // Throws (the Grabbed / Knockdown / GetUp states): who is holding this fighter, the damage
+        // its slam will deal, and how many times it has been slammed (a counter the presentation
+        // watches for the impact).
+        entt::entity grabbedBy = entt::null;
+        int32_t pendingGrabDamage = 0;
+        uint32_t slamCount = 0;
+        // The attacker's side of a throw: a fighter was actually caught (set when the victim enters
+        // Grabbed), and the throw ran out without catching anyone (its recovery is cut short).
+        bool throwConnected = false;
+        // The fireball cast: whether the tap-or-hold decision has been made, and if it came out slow.
+        // Ticks left of the punish window after this fighter's strike was perfectly blocked: it has no input,
+        // cannot guard, and every hit on it counts as a punish.
+        uint32_t punishWindowTicks = 0;
+        // Hits (or blocks) taken in the current string: 1 for the first, counting up while the fighter stays stunned.
+        uint32_t stringLinks = 0;
+        // Stunned by the smoke: stumbles toward the thrower and plays the drunk-walk clip until the stun ends.
+        bool smoked = false;
+        bool fireballDecided = false;
+        bool fireballSlow = false;
+        uint32_t slowCastTick = 0;
+        bool throwWhiffed = false;
+        // After getting up: ticks left in which this fighter cannot be thrown.
+        uint32_t throwImmuneTicks = 0;
+        // Entered KO from a slam: stays lying in the knockdown pose instead of playing the standing fall.
+        bool koFromSlam = false;
     };
 
     struct Health

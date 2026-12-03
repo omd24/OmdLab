@@ -65,6 +65,21 @@ namespace
             }
         }
 
+        // `ticks` ticks holding `button` down, not captured.
+        void Hold(FighterButton button, unsigned ticks)
+        {
+            for (unsigned i = 0; i < ticks; ++i)
+            {
+                Game::CaptureRun::TickPlan f;
+                f.input.buttons[static_cast<size_t>(button)].held = true;
+                f.input.buttons[static_cast<size_t>(button)].pressedThisTick = (i == 0);
+                out.push_back(f);
+            }
+            Game::CaptureRun::TickPlan release;
+            release.input.buttons[static_cast<size_t>(button)].releasedThisTick = true;
+            out.push_back(release);
+        }
+
         // Mark the last `count` appended ticks as capture frames with the given caption; if the
         // plan is shorter it also extends it (idle ticks) up to `count`.
         void CaptureLast(unsigned count, const char* caption)
@@ -319,10 +334,68 @@ namespace
             b.Wait(120);
             b.CaptureLast(130, "fireball");
         }
+        else if (name == "fireball_slow") // Special held: the slow cast in slow motion, then a slow fireball
+        {
+            b.Wait(14);
+            b.Hold(FighterButton::Special, 14);
+            b.Wait(150);
+            b.CaptureLast(180, "fireball_slow");
+        }
+        else if (name == "smoke") // Crouch + Special: the smoke ball travels to the dummy, which is stunned and stumbles
+        {
+            b.Wait(14);
+            {
+                Game::CaptureRun::TickPlan press;
+                press.input.buttons[static_cast<size_t>(FighterButton::Crouch)].held = true;
+                press.input.buttons[static_cast<size_t>(FighterButton::Special)].held = true;
+                press.input.buttons[static_cast<size_t>(FighterButton::Special)].pressedThisTick = true;
+                b.out.push_back(press);
+                Game::CaptureRun::TickPlan release;
+                release.input.buttons[static_cast<size_t>(FighterButton::Special)].releasedThisTick = true;
+                b.out.push_back(release);
+            }
+            b.Wait(150);
+            b.CaptureLast(170, "smoke");
+        }
+        else if (name == "rising_kick") // Crouch + Kick: the anti-air kick with its tall hitbox
+        {
+            b.Wait(14);
+            {
+                Game::CaptureRun::TickPlan press;
+                press.input.buttons[static_cast<size_t>(FighterButton::Crouch)].held = true;
+                press.input.buttons[static_cast<size_t>(FighterButton::Kick)].held = true;
+                press.input.buttons[static_cast<size_t>(FighterButton::Kick)].pressedThisTick = true;
+                b.out.push_back(press);
+                Game::CaptureRun::TickPlan release;
+                release.input.buttons[static_cast<size_t>(FighterButton::Kick)].releasedThisTick = true;
+                b.out.push_back(release);
+            }
+            b.Wait(60);
+            b.CaptureLast(90, "rising_kick");
+        }
         else if (name == "ai_sim") // Both fighters AI-driven (started by main.cpp); no scripted input.
         {
             b.Wait(2300);
             b.CaptureLast(5, "ai_sim");
+        }
+        else if (name == "grab" || name.rfind("grab_at_", 0) == 0) // Grab: reach, connect, lift, slam, knockdown, get up (the dummy stands close).
+        {
+            b.Wait(14);
+            b.Tap(FighterButton::Grab);
+            b.Wait(285);
+            b.CaptureLast(300, "grab");
+        }
+        else if (name == "grab_whiff") // A grab at a dummy that is out of reach: it must end after a short recovery, not play the whole slam.
+        {
+            b.Wait(14);
+            b.Tap(FighterButton::Grab);
+            b.Wait(110);
+            b.CaptureLast(120, "grab_whiff");
+        }
+        else if (name == "ai_feedback") // Same AI fight as ai_sim; frames around its first punish and perfect block (see the Stats log).
+        {
+            b.Wait(111);
+            b.CaptureLast(85, "ai_feedback");
         }
         else if (name == "combo_kkp") // kick, kick, punch -> kick_light -> kick_low -> hook_heavy
         {
@@ -338,11 +411,11 @@ namespace
         return b.out;
     }
 
-    const std::array<const char*, 33> kScripts = {
+    const std::array<const char*, 39> kScripts = {
         "idle", "punch", "kick", "punchkick", "walk", "walkhalf", "walk_flip", "run_flip", "jump", "jumpfwd",
         "jumpatk_n_p", "jumpatk_n_k", "jumpatk_f_p", "jumpatk_f_k", "jumpatk_b_p", "jumpatk_b_k", "jumpatk_n_pe", "jumpatk_n_ke", "jumpatk_f_ke", "jumpmash",
         "corner_left_level", "corner_left_pass", "corner_right_level",
-        "hook_light", "hook_heavy", "kick_low", "kick_heavy", "combo_ppp", "combo_kkk", "combo_ppk", "combo_kkp", "fireball", "ai_sim"
+        "hook_light", "hook_heavy", "kick_low", "kick_heavy", "combo_ppp", "combo_kkk", "combo_ppk", "combo_kkp", "fireball", "ai_sim", "ai_feedback", "grab", "grab_whiff", "fireball_slow", "rising_kick", "smoke"
     };
 
     // Dummy world-X for a capture run, before its plan starts (see CaptureRun::DummyX's own
@@ -373,6 +446,18 @@ namespace
         // reach - close for a neutral jump (about as close as body separation allows, since an
         // aerial move has no lunge to add reach), further out for a forward one. A backward jump
         // moves away from any reachable dummy, so it keeps the default (out of range) spacing.
+        if (name == "grab")
+        {
+            return 1.0f;
+        }
+        if (name.rfind("grab_at_", 0) == 0) // grab_at_<hundredths of a unit>: a grab against a dummy at that distance (reach test).
+        {
+            return static_cast<float>(std::atoi(name.c_str() + 8)) / 100.0f;
+        }
+        if (name == "grab_whiff")
+        {
+            return 3.0f;
+        }
         if (name.rfind("jumpatk_n_", 0) == 0)
         {
             return 0.75f;
@@ -425,6 +510,10 @@ namespace Game
 {
     bool CaptureRun::IsKnownScript(const std::string& scriptName)
     {
+        if (scriptName.rfind("grab_at_", 0) == 0)
+        {
+            return true; // The reach test: grab_at_<hundredths of a unit>.
+        }
         for (const char* s : kScripts)
         {
             if (scriptName == s)

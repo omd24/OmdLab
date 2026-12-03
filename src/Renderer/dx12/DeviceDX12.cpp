@@ -24,6 +24,7 @@ namespace
     ComPtr<ID3D12Device> g_device;
     ComPtr<ID3D12CommandQueue> g_commandQueue;
     ComPtr<IDXGISwapChain3> g_swapChain;
+    UINT g_presentInterval = 1;
 
     ComPtr<ID3D12DescriptorHeap> g_rtvHeap;
     UINT g_rtvDescriptorSize = 0;
@@ -465,6 +466,11 @@ namespace Renderer
         BindBackBufferAsRenderTarget(backBufferIndex);
     }
 
+    void DeviceDX12::SetVSync(bool enabled)
+    {
+        g_presentInterval = enabled ? 1u : 0u;
+    }
+
     void DeviceDX12::EndFrame()
     {
         const UINT backBufferIndex = g_swapChain->GetCurrentBackBufferIndex();
@@ -484,7 +490,7 @@ namespace Renderer
         ID3D12CommandList* commandLists[] = { g_commandList.Get() };
         g_commandQueue->ExecuteCommandLists(1, commandLists);
 
-        CheckHr(g_swapChain->Present(1, 0), "IDXGISwapChain::Present");
+        CheckHr(g_swapChain->Present(g_presentInterval, 0), "IDXGISwapChain::Present");
 
         WaitForGpu();
     }

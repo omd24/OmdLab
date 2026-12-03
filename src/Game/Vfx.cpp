@@ -292,6 +292,78 @@ namespace Game
                 particles.Burst(Flash(0.26f + 0.1f * i, { 1.6f, 2.2f, 3.0f, 0.8f }, 0.08f), p);
                 particles.Burst(Sparks(event, 6, { 1.6f, 2.2f, 3.0f, 1.0f }, { 0.5f, 0.9f, 2.4f, 0.0f }, 0.8f), p);
                 break;
+            case VfxType::Parry:
+            {
+                particles.Burst(Flash(1.5f, { 1.2f, 3.2f, 4.0f, 0.95f }, 0.2f), p);
+                particles.Burst(Flash(0.55f, { 3.5f, 4.0f, 4.0f, 1.0f }, 0.1f), p);
+                // A star of fast streaks in every direction, then a few slow drifting glints.
+                Engine::ParticleBurst star;
+                star.count = 22;
+                star.spread = 1.0f;
+                star.speedMin = 4.5f;
+                star.speedMax = 8.5f;
+                star.lifetimeMin = 0.22f;
+                star.lifetimeMax = 0.42f;
+                star.size0 = 0.15f;
+                star.size1 = 0.02f;
+                star.stretch = 6.0f;
+                star.drag = 3.0f;
+                star.color0 = { 1.4f, 3.4f, 4.2f, 1.0f };
+                star.color1 = { 0.2f, 0.8f, 2.4f, 0.0f };
+                particles.Burst(star, p);
+                Engine::ParticleBurst glints = star;
+                glints.count = 8;
+                glints.speedMin = 0.8f;
+                glints.speedMax = 2.0f;
+                glints.lifetimeMin = 0.4f;
+                glints.lifetimeMax = 0.7f;
+                glints.stretch = 1.5f;
+                glints.size0 = 0.1f;
+                particles.Burst(glints, p);
+                break;
+            }
+            case VfxType::Grab:
+            {
+                particles.Burst(Flash(1.2f, { 3.2f, 2.3f, 0.6f, 0.95f }, 0.2f), p);
+                particles.Burst(Flash(0.45f, { 4.0f, 3.6f, 2.4f, 1.0f }, 0.1f), p);
+                Engine::ParticleBurst star;
+                star.count = 14;
+                star.spread = 1.0f;
+                star.speedMin = 3.0f;
+                star.speedMax = 6.5f;
+                star.lifetimeMin = 0.2f;
+                star.lifetimeMax = 0.36f;
+                star.size0 = 0.13f;
+                star.size1 = 0.02f;
+                star.stretch = 5.0f;
+                star.drag = 3.0f;
+                star.color0 = { 3.2f, 2.4f, 0.7f, 1.0f };
+                star.color1 = { 1.6f, 0.6f, 0.1f, 0.0f };
+                particles.Burst(star, p);
+                break;
+            }
+            case VfxType::Slam:
+            {
+                particles.Burst(Flash(1.7f, { 3.4f, 2.5f, 1.0f, 0.9f }, 0.22f), p);
+                for (const float side : { -1.0f, 1.0f })
+                {
+                    particles.Burst(Droplets(12, { side * 0.9f, 0.55f, 0.0f }, 0.35f, 2.2f, 4.6f, 1.25f), p);
+                }
+                particles.Burst(Droplets(8, { 0.0f, 1.0f, 0.0f }, 0.4f, 2.4f, 4.4f, 1.2f), p);
+                particles.Burst(GreenMist(5, 0.55f), p);
+                break;
+            }
+            case VfxType::Smoke:
+            {
+                const int count = 2 + static_cast<int>(5.0f * i);
+                particles.Burst(Puff(count, { 0.0f, 0.7f, 0.0f }, 1.0f, 0.5f + 0.2f * i, { 0.82f, 0.84f, 0.9f, 0.6f }), p);
+                particles.Burst(Puff((std::max)(1, count / 2), { 0.0f, 0.3f, 0.0f }, 1.0f, 0.75f + 0.25f * i, { 0.68f, 0.7f, 0.76f, 0.4f }), p);
+                if (i > 0.6f)
+                {
+                    particles.Burst(Flash(0.9f, { 1.9f, 1.95f, 2.1f, 0.6f }, 0.14f), p);
+                }
+                break;
+            }
             case VfxType::BloodPool:
                 break; // Handled by the pool list, not the particles.
             case VfxType::Landing:
@@ -449,12 +521,12 @@ namespace Game
             glow.lifetimeMax = glow.lifetimeMin;
             glow.size0 = 0.95f;
             glow.size1 = 0.95f;
-            glow.color0 = { 3.0f, 1.5f, 0.45f, 0.5f };
+            glow.color0 = projectile.smoke ? XMFLOAT4{ 1.5f, 1.55f, 1.7f, 0.4f } : XMFLOAT4{ 3.0f, 1.5f, 0.45f, 0.5f };
             glow.color1 = glow.color0;
             system.particles.Burst(glow, front);
             glow.size0 = 0.42f;
             glow.size1 = 0.42f;
-            glow.color0 = { 3.0f, 2.6f, 1.6f, 0.8f };
+            glow.color0 = projectile.smoke ? XMFLOAT4{ 2.2f, 2.25f, 2.4f, 0.7f } : XMFLOAT4{ 3.0f, 2.6f, 1.6f, 0.8f };
             glow.color1 = glow.color0;
             system.particles.Burst(glow, front);
 
@@ -473,8 +545,14 @@ namespace Game
             trail.size1 = 0.03f;
             trail.drag = 2.0f;
             trail.gravity = -1.2f;
-            trail.color0 = { 3.0f, 1.5f, 0.4f, 0.9f };
-            trail.color1 = { 1.4f, 0.25f, 0.05f, 0.0f };
+            trail.color0 = projectile.smoke ? XMFLOAT4{ 1.1f, 1.12f, 1.2f, 0.7f } : XMFLOAT4{ 3.0f, 1.5f, 0.4f, 0.9f };
+            trail.color1 = projectile.smoke ? XMFLOAT4{ 0.5f, 0.5f, 0.55f, 0.0f } : XMFLOAT4{ 1.4f, 0.25f, 0.05f, 0.0f };
+            if (projectile.smoke)
+            {
+                trail.size0 = 0.26f;
+                trail.size1 = 0.1f;
+                trail.lifetimeMax = 0.5f;
+            }
             system.particles.EmitAlong(trail, from, front);
             system.projectileLast[slot] = front;
             system.projectileLastValid[slot] = 1;

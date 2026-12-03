@@ -59,6 +59,10 @@ namespace Game
             float ownHitVolume = 0.9f;
             float ownWhiffVolume = 0.65f;
             float ownVoiceVolume = 0.5f;     // Attack voice: kept under the hits and whiffs.
+            float parryVolume = 0.6f;        // The recorded callout on a perfect block.
+            float grabVolume = 1.05f;        // The recorded shouts when a throw connects and when it slams.
+            float smokeVolume = 0.8f;        // The recorded voice (voice_medium_1) on a smoke cast and when it catches someone.
+            float fireballVoiceVolume = 0.5f; // The recorded shout when a fireball is cast (it used to be the voice level x1.4 = 0.7).
             float voiceChance = 0.4f;        // Chance a light/medium attack (opener) has a voice at all...
             float heavyVoiceChance = 0.75f;  // ...and a heavy one (a string's ender).
             float ownKoVolume = 0.85f;
@@ -93,8 +97,12 @@ namespace Game
             LoadSet(m_voiceMedium, { "voice_medium_1" });
             LoadSet(m_voiceHeavy, { "voice_heavy_1", "voice_heavy_2" });
             m_voiceFireball = Engine::Audio::Load("voice_fireball");
+            m_voiceSmoke = Engine::Audio::Load("voice_medium_1");
             m_koOwn = Engine::Audio::Load("ko_own");
             m_fightOwn = Engine::Audio::Load("fight_own");
+            m_parry = Engine::Audio::Load("parry");
+            m_grab = Engine::Audio::Load("grab_1");
+            m_slamVoice = Engine::Audio::Load("grab_2");
             // The recorded sets always vary (never the same variant twice in a row), whatever
             // the global randomisation switch says.
             for (Set* set : { &m_hitOwn, &m_whiffOwn, &m_voiceMedium, &m_voiceHeavy })
@@ -126,6 +134,16 @@ namespace Game
         // Openers and middle links share a gentle level; the heavy ender sits at its normal level.
         void OnAttackStarted(const std::string& moveId, bool continuation)
         {
+            if (moveId == "smoke")
+            {
+                // Its own voice, unlike any other cast.
+                if (categories.fireball && categories.own && m_voiceSmoke != Engine::Audio::kInvalidSound)
+                {
+                    BeginEvent();
+                    Out(m_voiceSmoke, categories.smokeVolume, 0.85f, kGroupVoice, false);
+                }
+                return;
+            }
             const bool heavy = moveId.find("heavy") != std::string::npos;
             const bool fireball = moveId == "fireball";
             PlayAttackVoice(moveId, heavy, fireball, continuation);
@@ -259,6 +277,36 @@ namespace Game
             }
         }
 
+        // The perfect-block callout (a recorded voice): never ducked by what came before it.
+        void OnParry()
+        {
+            BeginEvent();
+            Out(m_parry, categories.parryVolume, 1.0f, 0, false);
+        }
+        // A throw connecting, and the slam: the recorded shouts, with a heavy thud under the slam.
+        void OnGrab()
+        {
+            BeginEvent();
+            Out(m_grab, categories.grabVolume, 1.0f, kGroupVoice, false);
+        }
+        void OnSlam()
+        {
+            BeginEvent();
+            Out(m_slamVoice, categories.grabVolume, 1.0f, kGroupVoice, false);
+            if (m_hitOwn.count > 0)
+            {
+                PlayRandom(m_hitOwn, categories.ownHitVolume * 1.4f, 0.85f, kGroupImpact, false);
+            }
+        }
+        // The smoke catching someone: the same voice, lower - a dazed sound, not an impact.
+        void OnSmoked()
+        {
+            if (categories.own && m_voiceSmoke != Engine::Audio::kInvalidSound)
+            {
+                BeginEvent();
+                Out(m_voiceSmoke, categories.smokeVolume * 0.85f, 0.7f, kGroupVoice, false);
+            }
+        }
         void OnFireballCancelled()
         {
             BeginEvent();
@@ -477,7 +525,7 @@ namespace Game
             {
                 if (categories.fireball && m_voiceFireball != Engine::Audio::kInvalidSound)
                 {
-                    Out(m_voiceFireball, categories.ownVoiceVolume * 1.4f, 1.0f, kGroupVoice, false);
+                    Out(m_voiceFireball, categories.fireballVoiceVolume, 1.0f, kGroupVoice, false);
                 }
                 return;
             }
@@ -511,8 +559,12 @@ namespace Game
         float m_lastVoice = -10.0f;
         bool m_lastOpenerVoiced = false;
         Engine::Audio::SoundId m_voiceFireball = Engine::Audio::kInvalidSound;
+        Engine::Audio::SoundId m_voiceSmoke = Engine::Audio::kInvalidSound;
         Engine::Audio::SoundId m_koOwn = Engine::Audio::kInvalidSound;
         Engine::Audio::SoundId m_fightOwn = Engine::Audio::kInvalidSound;
+        Engine::Audio::SoundId m_parry = Engine::Audio::kInvalidSound;
+        Engine::Audio::SoundId m_grab = Engine::Audio::kInvalidSound;
+        Engine::Audio::SoundId m_slamVoice = Engine::Audio::kInvalidSound;
         float m_lastWhiff = -10.0f;
         float m_lastRoarSeconds = -100.0f;
         bool m_randomize = RANDOM_SFX != 0;

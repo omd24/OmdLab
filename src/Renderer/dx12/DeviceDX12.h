@@ -47,6 +47,9 @@ namespace Renderer
         static void ClearAndBindRenderTarget();
         static void EndFrame();
 
+        // Present interval 1 (wait for the display) or 0 (do not).
+        static void SetVSync(bool enabled);
+
         // Raw device pointer for other dx12/ backend files that need to
         // create GPU resources (PSOs, buffers, ...). Only valid between
         // Init() and Shutdown().

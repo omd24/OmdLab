@@ -20,12 +20,16 @@ namespace Game
     {
         Hit,            // Contact sparks, flash and dust. intensity 0..1.
         Block,          // Cooler, smaller sparks.
+        Parry,          // A perfect block: a bright cyan flash and a radiating burst.
+        Grab,           // A throw connecting: a gold flash and a short burst.
+        Slam,           // The held fighter hitting the floor: a big flash, thrown water and mist.
         Knockout,       // Finishing blow: everything bigger.
         Landing,        // Green water thrown up either side of the feet.
         JumpOff,        // Splash at the feet as a fighter leaves the ground.
         Step,           // A small splash under a running fighter's foot.
         FireballImpact, // Fireball connecting.
         FireballClash,  // Two fireballs cancelling.
+        Smoke,          // Pale smoke puffs (the smoke projectile's hit, and around a stunned fighter). intensity 0..1.
         BloodPool,      // A pool that grows under a knocked-out fighter. `subject` is that fighter.
     };
 

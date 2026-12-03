@@ -307,6 +307,37 @@ move kick_heavy
     }
 }
 
+move rising_kick
+{
+    # Crouch + Kick: a stand-alone anti-air. Quicker than kick_heavy, with a tall hitbox that reaches
+    # up to a jumper coming down on the fighter (it reuses kick_heavy's clip and foot).
+    animationClip "kick_heavy"
+    inputButton Kick
+    modifier Crouch
+    startup 8
+    active 10
+    recovery 14
+    damage 14
+    onHitStun 22
+    onBlockStun 12
+    guardHeight mid
+    impact heavy
+    timingSnapFrames 8
+
+    hitbox
+    {
+        bone "RightFoot_020"
+        offsetX 0.15
+        offsetY 0.55
+        offsetZ 0
+        halfX 0.3
+        halfY 0.6
+        halfZ 0.2
+        frameStart 8
+        frameEnd 18
+    }
+}
+
 # Aerial moves - `stance air` makes a move selectable only while airborne (and a ground move
 # never while airborne), so Punch/Kick mid-jump resolve here instead of to the ground strings
 # above. There is no dedicated aerial animation: each reuses an existing ground clip and its
@@ -410,4 +441,68 @@ move fireball_projectile
     onBlockStun 12
     guardHeight mid
     hitStop 4
+}
+
+# The smoke: Crouch + Special casts it like a fireball, but the projectile does no damage and cannot be
+# blocked. Whoever it reaches is stunned for `onHitStun` (stumbling toward the caster, see
+# FighterState.cpp) - long enough for the caster to run in and start a full string. Jump over it.
+move smoke
+{
+    animationClip "special_fireball_light"
+    inputButton Special
+    modifier Crouch
+    startup 24
+    active 4
+    recovery 36
+    impact light
+    timingStart 0.17
+    timingWindup 0.24
+    timingContact 0.35
+    timingSnapFrames 5
+    timingOut 22
+    timingEnd 0.5
+    lunge 0
+    hitStop 0
+}
+
+move smoke_projectile
+{
+    damage 0
+    onHitStun 80
+    onBlockStun 80
+    guardHeight unblockable
+    hitStop 0
+}
+
+move grab
+{
+    # A command throw: cannot be blocked. On contact the victim is carried up, turned upside down and
+    # slammed (FighterState.cpp); the clip is warped so the slam lands on `grabSlam`.
+    animationClip "grab_slam"
+    inputButton Grab
+    startup 20
+    active 8
+    recovery 113
+    damage 32
+    guardHeight throw
+    grabSlam 98
+    impact heavy
+    timingStart 0.0
+    timingWindup 0.28
+    timingContact 0.50
+    timingSnapFrames 8
+    timingOut 90
+    timingEnd 1.0
+    lunge 0.35
+
+    hitbox
+    {
+        bone "LeftHand_010"
+        offsetX 0.05
+        offsetY 0.0
+        offsetZ 0
+        halfX 0.3
+        halfY 0.5
+        halfZ 0.3
+    }
 }

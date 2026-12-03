@@ -2,6 +2,7 @@
 
 #include "Projectile.h"
 
+#include "CombatTuning.h"
 #include "FighterState.h"
 #include "GameConstants.h"
 #include "Asset/Mesh.h"
@@ -12,6 +13,7 @@
 #include "Foundation/Log.h"
 #include "Renderer/Texture.h"
 
+#include <map>
 #include <DirectXMath.h>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +25,8 @@ namespace Game
     {
         constexpr const char* kCastMoveId = "fireball";
         constexpr const char* kHitMoveId = "fireball_projectile";
+        constexpr const char* kSmokeCastMoveId = "smoke";
+        constexpr const char* kSmokeHitMoveId = "smoke_projectile";
 
         constexpr float kSpeed = 6.0f;          // World units per second.
         constexpr float kSpawnForward = 0.7f;   // Release point, in front of the caster...
@@ -98,6 +102,49 @@ namespace Game
         }
         system.slotEntity.assign(capacity, entt::null);
         return system;
+    }
+
+    void SetFastFireball(MoveTable& table, bool fast)
+    {
+        struct Timing
+        {
+            uint32_t startup = 0;
+            uint32_t recovery = 0;
+        };
+        static std::map<const MoveTable*, Timing> authored;
+        MoveDefinition* cast = const_cast<MoveDefinition*>(table.FindById(kCastMoveId));
+        if (cast == nullptr)
+        {
+            return;
+        }
+        auto found = authored.find(&table);
+        if (found == authored.end())
+        {
+            found = authored.emplace(&table, Timing{ cast->startupFrames, cast->recoveryFrames }).first;
+        }
+        cast->startupFrames = fast ? std::max<uint32_t>(8u, found->second.startup * 6u / 10u) : found->second.startup;
+        cast->recoveryFrames = fast ? std::max<uint32_t>(10u, found->second.recovery * 6u / 10u) : found->second.recovery;
+    }
+
+    void SetDamageScale(MoveTable& table, float normalScale, float fireballScale, float throwScale)
+    {
+        static std::map<const MoveTable*, std::vector<int>> authored;
+        auto found = authored.find(&table);
+        if (found == authored.end())
+        {
+            std::vector<int> values;
+            for (const MoveDefinition& move : table.moves)
+            {
+                values.push_back(move.damage);
+            }
+            found = authored.emplace(&table, std::move(values)).first;
+        }
+        for (size_t i = 0; i < table.moves.size() && i < found->second.size(); ++i)
+        {
+            const bool fireball = table.moves[i].id == kHitMoveId;
+            const float scale = fireball ? fireballScale : (table.moves[i].guardHeight == GuardHeight::Throw ? normalScale * throwScale : normalScale);
+            table.moves[i].damage = static_cast<int>(std::lround(static_cast<float>(found->second[i]) * scale));
+        }
     }
 
     void CopyFireballMoves(const MoveTable& source, MoveTable& target)
@@ -222,12 +269,14 @@ namespace Game
             ProjectileCaster& casterData = registry.get<ProjectileCaster>(caster);
             const FighterState& state = registry.get<FighterState>(caster);
             const MoveSource& source = registry.get<MoveSource>(caster);
-            if (state.currentState != "Attack" || state.activeMoveId != kCastMoveId || source.moveTable == nullptr)
+            if (state.currentState != "Attack" || (state.activeMoveId != kCastMoveId && state.activeMoveId != kSmokeCastMoveId) ||
+                source.moveTable == nullptr)
             {
                 continue;
             }
-            const MoveDefinition* cast = source.moveTable->FindById(kCastMoveId);
-            const int32_t hitMoveIndex = source.moveTable->IndexOf(kHitMoveId);
+            const bool smokeCast = state.activeMoveId == kSmokeCastMoveId;
+            const MoveDefinition* cast = source.moveTable->FindById(smokeCast ? kSmokeCastMoveId : kCastMoveId);
+            const int32_t hitMoveIndex = source.moveTable->IndexOf(smokeCast ? kSmokeHitMoveId : kHitMoveId);
             // Released at the throw pose: the end of the wind-up plus, for a reshaped cast, the
             // snap into the throw.
             const uint32_t releaseFrame =
@@ -238,11 +287,18 @@ namespace Game
                 continue;
             }
 
-            bool ownerHasLive = false;
+            // One fireball per owner, except that a slow one in flight may be followed by a fast one.
+            bool liveFast = false;
+            bool liveSlow = false;
             for (const entt::entity entity : registry.view<Projectile>())
             {
-                ownerHasLive = ownerHasLive || registry.get<Projectile>(entity).owner == caster;
+                const Projectile& live = registry.get<Projectile>(entity);
+                if (live.owner == caster)
+                {
+                    (live.slow ? liveSlow : liveFast) = true;
+                }
             }
+            const bool ownerHasLive = liveFast || (liveSlow && state.fireballSlow);
             size_t slot = system.slotEntity.size();
             for (size_t i = 0; i < system.slotEntity.size(); ++i)
             {
@@ -273,7 +329,12 @@ namespace Game
             hitbox.ignoreEntity = caster;
             registry.emplace<Engine::Hitbox>(entity, hitbox);
             registry.emplace<MoveSource>(entity, source);
-            registry.emplace<Projectile>(entity, Projectile{ caster, direction * kSpeed, kMaxLifetimeTicks, slot });
+            const float speedFactor = state.fireballSlow ? Tuning::kSlowFireballSpeedFactor : 1.0f;
+            const float baseSpeed = smokeCast ? Tuning::kSmokeSpeed : kSpeed;
+            registry.emplace<Projectile>(
+                entity,
+                Projectile{ caster, direction * baseSpeed * speedFactor, static_cast<uint32_t>(static_cast<float>(kMaxLifetimeTicks) / speedFactor), slot,
+                            state.fireballSlow, smokeCast });
             system.slotEntity[slot] = entity;
         }
     }
@@ -301,9 +362,19 @@ namespace Game
             {
                 position = registry.get<Engine::Transform>(entity).position;
             }
+            // The smoke is a larger, pale ball; the fireball stays small and orange.
+            bool smoke = false;
+            if (entity != entt::null && registry.valid(entity))
+            {
+                smoke = registry.get<Projectile>(entity).smoke;
+            }
+            const float scale = smoke ? 1.35f : 1.0f;
             DirectX::XMFLOAT4X4 world;
-            DirectX::XMStoreFloat4x4(&world, DirectX::XMMatrixTranspose(DirectX::XMMatrixTranslation(position.x, position.y, position.z)));
+            DirectX::XMStoreFloat4x4(
+                &world, DirectX::XMMatrixTranspose(DirectX::XMMatrixScaling(scale, scale, scale) * DirectX::XMMatrixTranslation(position.x, position.y, position.z)));
             Renderer::Buffer::Update(system.drawItems[i].worldBuffer, &world, sizeof(world));
+            const DirectX::XMFLOAT4 tint = smoke ? DirectX::XMFLOAT4{ 2.1f, 2.15f, 2.3f, 1.0f } : DirectX::XMFLOAT4{ 3.0f, 1.7f, 0.6f, 1.0f };
+            Renderer::Buffer::Update(system.drawItems[i].tintBuffer, &tint, sizeof(tint));
         }
     }
 }

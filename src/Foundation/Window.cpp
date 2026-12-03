@@ -64,7 +64,7 @@ namespace Foundation
 
 #ifdef OMD_WINDOWS
 
-    HWND CreateGameWindow(const char* title, int width, int height)
+    HWND CreateGameWindow(const char* title, int width, int height, bool quiet)
     {
         WNDCLASSEXA windowClass = {};
         windowClass.cbSize = sizeof(windowClass);
@@ -87,11 +87,11 @@ namespace Foundation
         AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
 
         HWND hwnd = CreateWindowExA(
-            0,
+            quiet ? (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) : 0,
             windowClass.lpszClassName,
             title,
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT, CW_USEDEFAULT,
+            quiet ? -20000 : CW_USEDEFAULT, quiet ? -20000 : CW_USEDEFAULT,
             rect.right - rect.left, rect.bottom - rect.top,
             nullptr, nullptr, windowClass.hInstance, nullptr);
 
@@ -101,7 +101,7 @@ namespace Foundation
             return nullptr;
         }
 
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, quiet ? SW_SHOWNOACTIVATE : SW_SHOW);
         UpdateWindow(hwnd);
 
         g_gameWindow = hwnd;
