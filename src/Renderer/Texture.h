@@ -5,6 +5,8 @@
 
 #if defined(OMD_GFX_DX12)
     #include "dx12/TextureDX12.h"
+#elif defined(OMD_GFX_VULKAN)
+    #include "vulkan/TextureVulkan.h"
 #endif
 
 namespace Renderer

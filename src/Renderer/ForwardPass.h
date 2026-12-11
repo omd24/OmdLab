@@ -5,6 +5,8 @@
 
 #if defined(OMD_GFX_DX12)
     #include "dx12/ForwardPassDX12.h"
+#elif defined(OMD_GFX_VULKAN)
+    #include "vulkan/ForwardPassVulkan.h"
 #endif
 
 namespace Renderer

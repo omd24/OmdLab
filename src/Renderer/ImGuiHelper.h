@@ -2,13 +2,12 @@
 
 #include "PlatformMacros.h"
 
-#ifdef OMD_WINDOWS
-    #define WIN32_LEAN_AND_MEAN
-    #include <Windows.h>
-#endif
+#include "Foundation/Window.h"
 
 #if defined(OMD_GFX_DX12)
     #include "dx12/ImGuiHelperDX12.h"
+#elif defined(OMD_GFX_VULKAN)
+    #include "vulkan/ImGuiHelperVulkan.h"
 #endif
 
 namespace Renderer
@@ -20,7 +19,7 @@ namespace Renderer
     // agnostic front layer - see PlatformMacros.h.
     struct ImGuiHelper : public OMD_GFX_CLASS(ImGuiHelper)
     {
-        static void Init(HWND window)
+        static void Init(const Foundation::NativeWindow& window)
         {
             OMD_GFX_CALL(ImGuiHelper, Init(window));
         }

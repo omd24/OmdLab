@@ -2,13 +2,12 @@
 
 #include "PlatformMacros.h"
 
-#ifdef OMD_WINDOWS
-    #define WIN32_LEAN_AND_MEAN
-    #include <Windows.h>
-#endif
+#include "Foundation/Window.h"
 
 #if defined(OMD_GFX_DX12)
     #include "dx12/DeviceDX12.h"
+#elif defined(OMD_GFX_VULKAN)
+    #include "vulkan/DeviceVulkan.h"
 #endif
 
 #include <vector>
@@ -19,7 +18,7 @@ namespace Renderer
     // Backend-agnostic front layer - see PlatformMacros.h.
     struct Device : public OMD_GFX_CLASS(Device)
     {
-        static void Init(HWND window, unsigned int width, unsigned int height)
+        static void Init(const Foundation::NativeWindow& window, unsigned int width, unsigned int height)
         {
             OMD_GFX_CALL(Device, Init(window, width, height));
         }

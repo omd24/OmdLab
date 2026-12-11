@@ -7,6 +7,8 @@
 
 #if defined(OMD_GFX_DX12)
     #include "dx12/BufferDX12.h"
+#elif defined(OMD_GFX_VULKAN)
+    #include "vulkan/BufferVulkan.h"
 #endif
 
 namespace Renderer

@@ -1,7 +1,6 @@
 #pragma once
 
-#define WIN32_LEAN_AND_MEAN
-#include <Windows.h>
+#include "Foundation/Window.h"
 
 #include <dxgiformat.h>
 #include <vector>
@@ -23,7 +22,7 @@ namespace Renderer
 
     struct DeviceDX12
     {
-        static void Init(HWND window, unsigned int width, unsigned int height);
+        static void Init(const Foundation::NativeWindow& window, unsigned int width, unsigned int height);
         static void Shutdown();
 
         // One frame's fixed recipe, in three stages (see RenderTasks for

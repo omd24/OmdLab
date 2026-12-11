@@ -186,7 +186,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
         return -1;
     }
 
-    Renderer::RenderTasks::Init(window, windowWidth, windowHeight);
+    Renderer::RenderTasks::Init(Foundation::NativeWindow{ window }, windowWidth, windowHeight);
     if (quietRun)
     {
         Renderer::Device::SetVSync(false);
@@ -928,6 +928,8 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
 #if defined(OMD_PROTOTYPE)
     // TODO(OM): replace with real match flow and a screen-space HUD (see Hud.h / MatchFlow.h).
     Game::PrototypeConfig prototype;
+    prototype.muted = !(commandLine != nullptr && std::wstring(commandLine).find(L"--sound") != std::wstring::npos);
+    Engine::Audio::SetMuted(prototype.muted);
     Game::MatchFlow matchFlow;
     Game::HudState hudState;
     Game::CombatTextState combatText;
@@ -1653,6 +1655,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             Engine::Audio::SetMusicVolume(
                 currentMusic.empty() ? 0.0f : prototype.musicVolume * musicFade * (1.0f - Game::Tuning::kParryMusicDuck * juice.ParryEnvelope()));
         }
+        Engine::Audio::SetMuted(prototype.muted);
         sfxCues.SetScale(prototype.sfxVolume);
         sfxCues.Tick(deltaSeconds);
         float simDeltaSeconds = deltaSeconds * gameSpeed * (fastForward ? fastForwardFactor : 1.0f);
@@ -3196,6 +3199,8 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int)
             ImGui::Checkbox("SFX", &prototype.sfx);
             ImGui::SameLine();
             ImGui::Checkbox("Music", &prototype.music);
+            ImGui::SameLine();
+            ImGui::Checkbox("Mute all", &prototype.muted);
             ImGui::SliderFloat("SFX volume", &prototype.sfxVolume, 0.0f, 3.0f);
             ImGui::SliderFloat("Music volume", &prototype.musicVolume, 0.0f, 1.0f);
             {

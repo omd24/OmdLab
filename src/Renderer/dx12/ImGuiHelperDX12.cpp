@@ -62,7 +62,7 @@ namespace
 
 namespace Renderer
 {
-    void ImGuiHelperDX12::Init(HWND window)
+    void ImGuiHelperDX12::Init(const Foundation::NativeWindow& window)
     {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
@@ -72,7 +72,7 @@ namespace Renderer
 
         ImGui::StyleColorsDark();
 
-        ImGui_ImplWin32_Init(window);
+        ImGui_ImplWin32_Init(window.hwnd);
         Foundation::SetWindowMessageHook(ImGui_ImplWin32_WndProcHandler);
 
         ID3D12Device* device = DeviceDX12::GetDevice();

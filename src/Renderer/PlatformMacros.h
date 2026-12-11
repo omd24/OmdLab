@@ -4,9 +4,10 @@
 //
 // Renderer code is split into a backend-agnostic front layer (this
 // project's top-level headers) and one implementation per graphics
-// backend, in its own subfolder (e.g. dx12/). Exactly one backend define
-// is active per build: OMD_GFX_DX12 for now. OMD_GFX_VULKAN is reserved
-// for a future backend that does not exist yet and is not being built now.
+// backend, in its own subfolder (dx12/, vulkan/). Exactly one backend define
+// is active per build: OMD_GFX_DX12 ("Debug"/"Release" configurations) or
+// OMD_GFX_VULKAN ("Debug Vulkan"/"Release Vulkan", partial - see
+// local/PORT_VULKAN_ANDROID.md for which passes are ported).
 //
 // A front-layer type inherits from the macro-resolved backend type of the
 // same name, e.g.:
@@ -27,15 +28,9 @@
 //
 // Naming convention (binding, must be followed by every type added to
 // Renderer): a front-layer type named X must have its DX12 implementation
-// named XDX12, declared under Renderer/dx12/. A future second backend, if
-// one is ever built, must follow the same rule (XVulkan under
-// Renderer/vulkan/). OMD_GFX_CLASS depends on this naming rule holding for
-// every type; breaking it breaks compilation for that type.
-//
-// No vulkan/ folder or stub implementation exists yet, and none should be
-// added speculatively - adding a real second backend later only requires
-// an #elif branch here plus populating Renderer/vulkan/; existing
-// front-layer and DX12 code do not need to change.
+// named XDX12, declared under Renderer/dx12/, and its Vulkan implementation
+// XVulkan under Renderer/vulkan/. OMD_GFX_CLASS depends on this naming rule
+// holding for every type; breaking it breaks compilation for that type.
 
 #if defined(OMD_GFX_DX12)
     #define OMD_GFX_CLASS(name) name##DX12

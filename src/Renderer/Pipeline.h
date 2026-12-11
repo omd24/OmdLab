@@ -5,6 +5,8 @@
 
 #if defined(OMD_GFX_DX12)
     #include "dx12/PipelineDX12.h"
+#elif defined(OMD_GFX_VULKAN)
+    #include "vulkan/PipelineVulkan.h"
 #endif
 
 namespace Renderer

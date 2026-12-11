@@ -17,10 +17,7 @@
 #include <DirectXMath.h>
 #include <functional>
 
-#ifdef OMD_WINDOWS
-    #define WIN32_LEAN_AND_MEAN
-    #include <Windows.h>
-#endif
+#include "Foundation/Window.h"
 
 #include <imgui.h>
 
@@ -49,7 +46,7 @@ namespace Renderer
     // replacing the single hardcoded light and the planar projected shadows.
     struct RenderTasks
     {
-        static void Init(HWND window, unsigned int width, unsigned int height)
+        static void Init(const Foundation::NativeWindow& window, unsigned int width, unsigned int height)
         {
             Device::Init(window, width, height);
             BackgroundPass::Init();
@@ -243,7 +240,12 @@ namespace Renderer
                 // actually absent - clear the back buffer directly instead.
                 Device::ClearAndBindRenderTarget();
             }
-#ifdef OMD_DEV_TOOLS
+#if defined(OMD_GFX_VULKAN)
+            // Vulkan bring-up (milestone 1, local/PORT_VULKAN_ANDROID.md): the mesh passes and the
+            // ImGui renderer aren't ported yet, so the bring-up triangle is always drawn - it is the
+            // only visible proof that the backend works end to end. Remove with the M3 mesh passes.
+            ForwardPass::Render({ viewProjection });
+#elif defined(OMD_DEV_TOOLS)
             if (enableForwardPass)
             {
                 ForwardPass::Render({ viewProjection });

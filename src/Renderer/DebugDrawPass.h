@@ -6,6 +6,8 @@
 
 #if defined(OMD_GFX_DX12)
     #include "dx12/DebugDrawPassDX12.h"
+#elif defined(OMD_GFX_VULKAN)
+    #include "vulkan/DebugDrawPassVulkan.h"
 #endif
 
 #include <vector>

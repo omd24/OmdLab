@@ -7,6 +7,16 @@
 
 namespace Foundation
 {
+    // Platform window handle handed to the renderer (Device/ImGuiHelper/RenderTasks::Init).
+    // Non-owning: Foundation (or the OS, on mobile) owns the window; a graphics backend only
+    // creates its own swap chain / surface from it and must not destroy it.
+    struct NativeWindow
+    {
+#ifdef OMD_WINDOWS
+        HWND hwnd = nullptr;
+#endif
+    };
+
     // Allocates a console window and redirects stdin/stdout/stderr onto it. Without this,
     // stdout is not a valid handle under the Windows subsystem, so Log's console sink would
     // silently go nowhere.

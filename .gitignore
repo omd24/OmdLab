@@ -38,3 +38,6 @@ NOTES/
 
 src/.VSCodeCounter/
 /data/combat_shared/README.md
+
+# Generated SPIR-V (build/compile-shaders-spirv.ps1)
+/data/shaders/spv/

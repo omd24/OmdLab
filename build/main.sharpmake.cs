@@ -1,10 +1,72 @@
+using System;
 using Sharpmake;
 
-public class BaseTarget : Target
+// Graphics backend as a target fragment, so the solution gets Debug/Release x DX12/Vulkan
+// configurations side by side (see Renderer/PlatformMacros.h for how the backend is selected
+// at compile time). DX12 configurations keep their original names ("Debug", "Release") and
+// output folders; Vulkan ones are "Debug Vulkan" / "Release Vulkan" in bin/<opt>_vulkan_win64.
+[Fragment, Flags]
+public enum GfxBackend
 {
-    public BaseTarget()
-        : base(Platform.win64, DevEnv.vs2022, Optimization.Debug | Optimization.Release)
+    DX12 = 1 << 0,
+    Vulkan = 1 << 1,
+}
+
+public class BaseTarget : ITarget
+{
+    public Platform Platform;
+    public DevEnv DevEnv;
+    public Optimization Optimization;
+    public GfxBackend GfxBackend;
+
+    public BaseTarget() { }
+
+    public BaseTarget(Platform platform, DevEnv devEnv, Optimization optimization, GfxBackend gfxBackend)
     {
+        Platform = platform;
+        DevEnv = devEnv;
+        Optimization = optimization;
+        GfxBackend = gfxBackend;
+    }
+
+    public static BaseTarget All()
+    {
+        return new BaseTarget(Platform.win64, DevEnv.vs2022, Optimization.Debug | Optimization.Release, GfxBackend.DX12 | GfxBackend.Vulkan);
+    }
+
+    // Configuration name as Visual Studio shows it.
+    public string ConfigName
+    {
+        get { return GfxBackend == GfxBackend.DX12 ? Optimization.ToString() : Optimization.ToString() + " " + GfxBackend.ToString(); }
+    }
+
+    // Output folder stem: "debug_win64" (DX12, unchanged) or "debug_vulkan_win64".
+    public string OutputStem
+    {
+        get
+        {
+            string opt = Optimization.ToString().ToLowerInvariant();
+            return GfxBackend == GfxBackend.DX12 ? opt + "_win64" : opt + "_vulkan_win64";
+        }
+    }
+}
+
+// Vulkan SDK, located through the VULKAN_SDK environment variable its installer sets.
+// Only the Vulkan configurations need it; generation fails with a clear message if it is
+// missing, rather than producing projects that fail later with missing headers.
+public static class VulkanSdk
+{
+    public static string Root
+    {
+        get
+        {
+            string root = System.Environment.GetEnvironmentVariable("VULKAN_SDK");
+            if (string.IsNullOrEmpty(root))
+            {
+                throw new Error("VULKAN_SDK is not set - install the LunarG Vulkan SDK (see local/PORT_VULKAN_ANDROID.md)");
+            }
+            return root;
+        }
     }
 }
 
@@ -32,18 +94,19 @@ public abstract class OmdLabProjectBase : Project
         : base(typeof(BaseTarget))
     {
         Name = name;
-        AddTargets(new BaseTarget());
+        AddTargets(BaseTarget.All());
         SourceRootPath = $@"[project.SharpmakeCsPath]/../src/{name}";
     }
 
     [Configure]
-    public virtual void ConfigureAll(Configuration conf, Target target)
+    public virtual void ConfigureAll(Configuration conf, BaseTarget target)
     {
+        conf.Name = target.ConfigName;
         conf.Output = Configuration.OutputType.Lib;
         conf.ProjectPath = @"[project.SharpmakeCsPath]/../projects";
 
-        conf.TargetPath = $@"[project.SharpmakeCsPath]/../bin/[target.Optimization]_[target.Platform]";
-        conf.IntermediatePath = $@"[project.SharpmakeCsPath]/../tmp/intermediate/{Name}/obj_[target.Optimization]_[target.Platform]";
+        conf.TargetPath = $@"[project.SharpmakeCsPath]/../bin/{target.OutputStem}";
+        conf.IntermediatePath = $@"[project.SharpmakeCsPath]/../tmp/intermediate/{Name}/obj_{target.OutputStem}";
 
         conf.Options.Add(Options.Vc.Compiler.CppLanguageStandard.CPP20);
         conf.Options.Add(Options.Vc.Compiler.Exceptions.Enable);
@@ -74,8 +137,20 @@ public abstract class OmdLabProjectBase : Project
         }
 
         // Graphics backend selection - see Renderer/PlatformMacros.h.
-        // Global so every project's headers agree on which backend is active.
-        conf.Defines.Add("OMD_GFX_DX12");
+        // Global so every project's headers agree on which backend is active. Each backend's
+        // source folder (and its ImGui renderer backend) is excluded from the other's build.
+        if (target.GfxBackend == GfxBackend.DX12)
+        {
+            conf.Defines.Add("OMD_GFX_DX12");
+            conf.SourceFilesBuildExcludeRegex.Add(@"[\\/]Renderer[\\/]vulkan[\\/]");
+        }
+        else
+        {
+            conf.Defines.Add("OMD_GFX_VULKAN");
+            conf.SourceFilesBuildExcludeRegex.Add(@"[\\/]Renderer[\\/]dx12[\\/]");
+            conf.SourceFilesBuildExcludeRegex.Add(@"imgui_impl_dx12\.cpp$");
+            conf.IncludePaths.Add(System.IO.Path.Combine(VulkanSdk.Root, "Include"));
+        }
 
         // Gates developer-only tooling (ImGui and everything built on it: the "Renderer Debug"
         // window, DebugDrawPass, LocalTestScene, Game's own debug UI/collision test rig) -
@@ -99,7 +174,7 @@ public class Foundation : OmdLabProjectBase
 {
     public Foundation() : base("Foundation") { }
 
-    public override void ConfigureAll(Configuration conf, Target target)
+    public override void ConfigureAll(Configuration conf, BaseTarget target)
     {
         base.ConfigureAll(conf, target);
         // XInput gamepad polling (Foundation/Input.cpp).
@@ -122,11 +197,23 @@ public class Renderer : OmdLabProjectBase
         AdditionalSourceRootPaths.Add(@"[project.SharpmakeCsPath]/../thirdParty/imgui");
     }
 
-    public override void ConfigureAll(Configuration conf, Target target)
+    public override void ConfigureAll(Configuration conf, BaseTarget target)
     {
         base.ConfigureAll(conf, target);
         conf.AddPublicDependency<Foundation>(target);
-        conf.LibraryFiles.Add("d3d12.lib", "dxgi.lib");
+        if (target.GfxBackend == GfxBackend.DX12)
+        {
+            conf.LibraryFiles.Add("d3d12.lib", "dxgi.lib");
+        }
+        else
+        {
+            conf.LibraryFiles.Add(System.IO.Path.Combine(VulkanSdk.Root, "Lib", "vulkan-1.lib"));
+
+            // HLSL -> SPIR-V, offline (see build/compile-shaders-spirv.ps1). Runs before Renderer
+            // builds so data/shaders/spv/ is current whenever a Vulkan game.exe is.
+            conf.EventPreBuild.Add(
+                @"powershell -NoProfile -ExecutionPolicy Bypass -File ""$(SolutionDir)..\build\compile-shaders-spirv.ps1""");
+        }
         conf.ReferencesByNuGetPackage.Add("Microsoft.Direct3D.D3D12", AgilitySdk.NuGetVersion);
         conf.CustomProperties.Add("Microsoft_Direct3D_D3D12_D3D12SDKPath", AgilitySdk.SdkPath);
         conf.ReferencesByNuGetPackage.Add("Microsoft.Direct3D.DXC", Dxc.NuGetVersion);
@@ -140,7 +227,7 @@ public class Asset : OmdLabProjectBase
 {
     public Asset() : base("Asset") { }
 
-    public override void ConfigureAll(Configuration conf, Target target)
+    public override void ConfigureAll(Configuration conf, BaseTarget target)
     {
         base.ConfigureAll(conf, target);
         conf.AddPublicDependency<Foundation>(target);
@@ -158,7 +245,7 @@ public class Engine : OmdLabProjectBase
 {
     public Engine() : base("Engine") { }
 
-    public override void ConfigureAll(Configuration conf, Target target)
+    public override void ConfigureAll(Configuration conf, BaseTarget target)
     {
         base.ConfigureAll(conf, target);
         conf.AddPublicDependency<Foundation>(target);
@@ -184,11 +271,11 @@ public class Game : OmdLabProjectBase
 {
     public Game() : base("Game") { }
 
-    public override void ConfigureAll(Configuration conf, Target target)
+    public override void ConfigureAll(Configuration conf, BaseTarget target)
     {
         base.ConfigureAll(conf, target);
         conf.Output = Configuration.OutputType.Exe;
-        conf.TargetPath = $@"[project.SharpmakeCsPath]/../bin/[target.Optimization]_[target.Platform]";
+        conf.TargetPath = $@"[project.SharpmakeCsPath]/../bin/{target.OutputStem}";
 
         conf.VcxprojUserFile = new Configuration.VcxprojUserFileSettings();
         conf.VcxprojUserFile.LocalDebuggerWorkingDirectory = @"[project.SharpmakeCsPath]/..";
@@ -212,12 +299,13 @@ public class OmdLabSolution : Solution
         : base(typeof(BaseTarget))
     {
         Name = "OmdLab";
-        AddTargets(new BaseTarget());
+        AddTargets(BaseTarget.All());
     }
 
     [Configure]
-    public void ConfigureAll(Configuration conf, Target target)
+    public void ConfigureAll(Configuration conf, BaseTarget target)
     {
+        conf.Name = target.ConfigName;
         conf.SolutionPath = @"[solution.SharpmakeCsPath]/../projects";
         conf.SolutionFileName = $"OmdLab_{target.Platform}_{target.DevEnv}";
 

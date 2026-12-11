@@ -31,6 +31,9 @@ namespace Engine
                 uint32_t startOrder = 0;
             };
 
+            // Engine-level volume: headroom for overlapping sounds; 0 while muted.
+            constexpr float kMasterHeadroom = 0.8f;
+            bool g_muted = false;
             ma_engine g_engine;
             bool g_ready = false;
             std::vector<std::string> g_paths; // SoundId -> resolved file path
@@ -73,7 +76,7 @@ namespace Engine
                 Foundation::Log::Write(Foundation::Log::Severity::Warning, "Audio", "no audio device - sound disabled");
                 return false;
             }
-            ma_engine_set_volume(&g_engine, 0.8f); // headroom for overlapping sounds
+            ma_engine_set_volume(&g_engine, g_muted ? 0.0f : kMasterHeadroom);
             g_voices = new Voice[kVoiceCount];
             std::memset(static_cast<void*>(g_voices), 0, sizeof(Voice) * kVoiceCount);
             g_ready = true;
@@ -301,6 +304,19 @@ namespace Engine
             if (g_musicActive)
             {
                 ma_sound_set_volume(&g_music, volume);
+            }
+        }
+
+        void SetMuted(bool muted)
+        {
+            if (muted == g_muted)
+            {
+                return;
+            }
+            g_muted = muted;
+            if (g_ready)
+            {
+                ma_engine_set_volume(&g_engine, muted ? 0.0f : kMasterHeadroom);
             }
         }
 

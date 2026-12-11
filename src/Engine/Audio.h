@@ -36,6 +36,9 @@ namespace Engine
 
         void SetMasterVolume(float volume);
 
+        // Silences everything (engine volume 0) without stopping sounds; may be called before Init.
+        void SetMuted(bool muted);
+
         // A sound repeated until stopped (movement loops). Returns a handle for StopLoop /
         // SetLoopVolume, or -1 if the sound is invalid or no loop slot is free.
         using LoopId = int;

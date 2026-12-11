@@ -296,8 +296,9 @@ namespace
 
 namespace Renderer
 {
-    void DeviceDX12::Init(HWND window, unsigned int width, unsigned int height)
+    void DeviceDX12::Init(const Foundation::NativeWindow& nativeWindow, unsigned int width, unsigned int height)
     {
+        HWND window = nativeWindow.hwnd;
         g_window = window;
         g_width = width;
         g_height = height;

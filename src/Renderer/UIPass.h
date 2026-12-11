@@ -4,6 +4,8 @@
 
 #if defined(OMD_GFX_DX12)
     #include "dx12/UIPassDX12.h"
+#elif defined(OMD_GFX_VULKAN)
+    #include "vulkan/UIPassVulkan.h"
 #endif
 
 namespace Renderer
